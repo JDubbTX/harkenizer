@@ -1,0 +1,805 @@
+package com.harkenizer.app.service
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.harkenizer.app.MainActivity
+import com.harkenizer.app.HarkenizerApp
+import com.harkenizer.app.R
+import com.harkenizer.app.ble.BleConnectionState
+import com.harkenizer.app.ble.OmiButtonEvent
+import com.harkenizer.app.data.SummaryStatus
+import com.harkenizer.app.data.TranscriptEntity
+import com.harkenizer.app.data.TranscriptSource
+import com.harkenizer.app.gemini.LiveSessionState
+import com.harkenizer.app.gemini.RecordingMemoryTools
+import com.harkenizer.app.gemini.RetryableGeminiException
+import com.harkenizer.app.integrations.DeviceIntegrationTools
+import com.harkenizer.app.integrations.DirectCloudTools
+import com.harkenizer.app.mcp.McpGeminiBridge
+import com.harkenizer.app.mcp.McpTimeZoneLocalizer
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+
+/**
+ * Always-on foreground service that keeps the Omi BLE connection alive,
+ * feeds decoded audio continuously into Sherpa-ONNX on-device STT,
+ * automatically triggers Gemini summarization on every completed transcript,
+ * and launches/toggles a 2-way Gemini Live voice conversation when the pendant button is pushed.
+ */
+class OmiForegroundService : Service() {
+
+    private val app: HarkenizerApp get() = application as HarkenizerApp
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var lastButtonTriggerMs: Long = 0L
+    @Volatile
+    private var resumePhoneMicAfterLive: Boolean = false
+    private val inFlightSummaryIds = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        startForegroundSafely(buildNotification("Starting Harkenizer...", isLiveActive = false))
+        _isRunning.value = true
+
+        acquireWakeLock()
+        wirePipelines()
+        autoInitializeComponents()
+        startPeriodicCleanupLoop()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_LIVE -> {
+                serviceScope.launch { toggleGeminiLiveSession() }
+            }
+            ACTION_TOGGLE_PAUSE_LISTENING -> {
+                togglePauseListeningInternal()
+            }
+            ACTION_FINALIZE_NOW -> {
+                app.transcriber.finalizeNow()
+            }
+            ACTION_RETRY_SUMMARY -> {
+                val id = intent.getLongExtra(EXTRA_TRANSCRIPT_ID, -1L)
+                if (id > 0L) {
+                    serviceScope.launch { summarizeTranscriptById(id) }
+                }
+            }
+            ACTION_CONNECT_DEVICE -> {
+                val address = intent.getStringExtra(EXTRA_DEVICE_ADDRESS)
+                val name = intent.getStringExtra(EXTRA_DEVICE_NAME)
+                if (!address.isNullOrBlank()) {
+                    serviceScope.launch {
+                        val settings = app.settingsRepository.getSettings()
+                        app.settingsRepository.setSavedDevice(address, name ?: "Omi Pendant")
+                        app.bleManager.connect(address, name, autoReconnect = settings.autoReconnect)
+                    }
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        _isRunning.value = false
+        _isListeningPaused.value = false
+        if (app.liveSession.isActive()) {
+            app.liveSession.stop(playEndTone = false)
+        }
+        app.transcriber.setPaused(false)
+        app.bleManager.disconnect()
+        releaseWakeLock()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun autoInitializeComponents() {
+        serviceScope.launch {
+            val settings = app.settingsRepository.getSettings()
+            app.transcriber.setSilenceTimeoutSeconds(settings.silenceTimeoutSeconds)
+            app.bleManager.setAutoReconnect(settings.autoReconnect)
+
+            // Initialize Sherpa-ONNX immediately if model is already downloaded
+            app.modelDownloadManager.getReadyPaths()?.let { paths ->
+                if (!app.transcriber.isInitialized.value) {
+                    app.transcriber.initialize(paths)
+                }
+            }
+
+            // Auto-connect to previously paired Omi pendant
+            if (settings.savedDeviceAddress.isNotBlank() &&
+                app.bleManager.connectionState.value == BleConnectionState.DISCONNECTED
+            ) {
+                app.bleManager.connect(
+                    address = settings.savedDeviceAddress,
+                    name = settings.savedDeviceName.ifBlank { "Omi Pendant" },
+                    autoReconnect = settings.autoReconnect
+                )
+            }
+        }
+    }
+
+    private fun wirePipelines() {
+        // 1. Keep transcriber & BLE settings synced dynamically
+        serviceScope.launch {
+            app.settingsRepository.settingsFlow.collect { settings ->
+                app.transcriber.setSilenceTimeoutSeconds(settings.silenceTimeoutSeconds)
+                app.bleManager.setAutoReconnect(settings.autoReconnect)
+            }
+        }
+
+        // 2. Route decoded 16kHz PCM from Omi pendant -> either Gemini Live OR Always-On Transcriber
+        serviceScope.launch {
+            app.bleManager.pcmAudioFlow.collect { pcm ->
+                if (app.liveSession.isActive()) {
+                    app.liveSession.feedPendantPcm(pcm)
+                } else if (!_isListeningPaused.value) {
+                    app.transcriber.acceptPcm(pcm)
+                }
+            }
+        }
+
+        // 3. Auto-save every finalized transcript & immediately summarize with Gemini
+        serviceScope.launch {
+            app.transcriber.completedTranscripts.collect { completed ->
+                val id = app.database.transcriptDao().insert(
+                    TranscriptEntity(
+                        transcript = completed.text,
+                        durationSeconds = completed.durationSeconds,
+                        summaryStatus = SummaryStatus.PENDING,
+                        source = if (app.bleManager.isUsingPhoneMic.value) {
+                            TranscriptSource.PHONE_MIC
+                        } else {
+                            TranscriptSource.PENDANT
+                        },
+                        audioFilePath = completed.audioFilePath
+                    )
+                )
+                summarizeTranscriptById(id)
+            }
+        }
+
+        // 4. Handle physical button presses on the Omi pendant
+        serviceScope.launch {
+            app.bleManager.buttonEventFlow.collect { event ->
+                // Ignore raw BUTTON_DOWN / UNKNOWN packets so they never trigger Gemini Live
+                // prematurely or block a DOUBLE_TAP behind the debounce window.
+                if (event == OmiButtonEvent.BUTTON_DOWN || event == OmiButtonEvent.UNKNOWN) {
+                    Log.d(TAG, "Ignoring raw button event: $event")
+                    return@collect
+                }
+
+                val now = System.currentTimeMillis()
+                if (now - lastButtonTriggerMs < 600L) return@collect
+                lastButtonTriggerMs = now
+
+                when (event) {
+                    OmiButtonEvent.SINGLE_TAP -> {
+                        Log.i(TAG, "Pendant single-tap -> toggling Gemini Live 2-way voice")
+                        toggleGeminiLiveSession()
+                    }
+                    OmiButtonEvent.DOUBLE_TAP -> {
+                        Log.i(TAG, "Pendant double-tap -> toggling pause/resume listening")
+                        togglePauseListeningInternal()
+                        playPauseToggleTone(paused = _isListeningPaused.value)
+                    }
+                    else -> {
+                        Log.d(TAG, "Unhandled button event: $event")
+                    }
+                }
+            }
+        }
+
+        // 5. Keep persistent notification live-updated with connection, battery, pause, and Gemini Live state
+        serviceScope.launch {
+            combine(
+                app.bleManager.connectionState,
+                app.bleManager.connectedDeviceName,
+                app.bleManager.batteryLevel,
+                app.liveSession.state,
+                combine(app.transcriber.isInitialized, _isListeningPaused) { ready, paused -> ready to paused }
+            ) { bleState, devName, battery, liveState, (sttReady, isPaused) ->
+                val isLive = liveState == LiveSessionState.CONNECTING ||
+                    liveState == LiveSessionState.LISTENING ||
+                    liveState == LiveSessionState.SPEAKING
+
+                val text = when {
+                    liveState == LiveSessionState.SPEAKING -> "Gemini Live: Speaking..."
+                    liveState == LiveSessionState.LISTENING -> "Gemini Live: Listening (tap button to end)"
+                    liveState == LiveSessionState.CONNECTING -> "Connecting to Gemini Live..."
+                    bleState == BleConnectionState.STREAMING -> {
+                        val sttStr = when {
+                            isPaused -> "Listening Paused"
+                            sttReady -> "Transcribing"
+                            else -> "Download STT model"
+                        }
+                        if (app.bleManager.isUsingPhoneMic.value) {
+                            "Phone mic • $sttStr"
+                        } else {
+                            val battStr = battery?.let { " • $it%" }.orEmpty()
+                            "${devName ?: "Omi"} connected$battStr • $sttStr"
+                        }
+                    }
+                    bleState == BleConnectionState.CONNECTED -> "${devName ?: "Omi"} connected"
+                    bleState == BleConnectionState.CONNECTING -> "Connecting to ${devName ?: "Omi"}..."
+                    bleState == BleConnectionState.SCANNING -> "Scanning for Omi pendant..."
+                    else -> if (isPaused) "Listening Paused" else "Ready — tap Record or connect a pendant"
+                }
+                Triple(text, isLive, isPaused)
+            }.collect { (statusText, isLive, isPaused) ->
+                updateNotification(statusText, isLive, isPaused)
+            }
+        }
+    }
+
+    private fun togglePauseListeningInternal() {
+        val nextPaused = !_isListeningPaused.value
+        _isListeningPaused.value = nextPaused
+        if (nextPaused) {
+            // Finalize any speech captured before pausing so nothing is lost
+            app.transcriber.finalizeNow()
+            app.transcriber.setPaused(true)
+            app.bleManager.setHardwarePaused(true)
+            Log.i(TAG, "Always-on listening PAUSED by user")
+        } else {
+            if (!app.liveSession.isActive()) {
+                app.transcriber.setPaused(false)
+            }
+            app.bleManager.setHardwarePaused(false)
+            Log.i(TAG, "Always-on listening RESUMED by user")
+        }
+    }
+
+    private fun playPauseToggleTone(paused: Boolean) {
+        runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55)
+            tone.startTone(
+                if (paused) ToneGenerator.TONE_PROP_NACK else ToneGenerator.TONE_PROP_ACK,
+                160
+            )
+            serviceScope.launch {
+                delay(250L)
+                runCatching { tone.release() }
+            }
+        }
+    }
+
+    private suspend fun toggleGeminiLiveSession() {
+        if (app.liveSession.isActive()) {
+            val stopResult = app.liveSession.stop(playEndTone = true)
+            // Respect user's pause setting when returning from Gemini Live
+            app.transcriber.setPaused(_isListeningPaused.value)
+            if (_isListeningPaused.value) {
+                app.bleManager.setHardwarePaused(true)
+            }
+
+            val settings = app.settingsRepository.getSettings()
+            app.usageTracker.recordLiveAudioUsage(
+                model = settings.liveModel,
+                inputSeconds = stopResult.inputAudioSeconds,
+                outputSeconds = stopResult.outputAudioSeconds
+            )
+
+            // Save & summarize the 2-way Gemini voice conversation in the Timeline too
+            if (stopResult.transcript.isNotBlank()) {
+                val id = app.database.transcriptDao().insert(
+                    TranscriptEntity(
+                        transcript = stopResult.transcript,
+                        summaryStatus = SummaryStatus.PENDING,
+                        source = TranscriptSource.GEMINI_LIVE
+                    )
+                )
+                summarizeTranscriptById(id)
+            }
+            if (resumePhoneMicAfterLive) {
+                resumePhoneMicAfterLive = false
+                if (!_isListeningPaused.value) {
+                    app.bleManager.startPhoneMic()
+                }
+            }
+            return
+        }
+
+        val settings = app.settingsRepository.getSettings()
+        if (settings.geminiApiKey.isBlank()) {
+            app.liveSession.start(
+                apiKey = "",
+                model = settings.liveModel,
+                voiceName = settings.liveVoice,
+                systemInstruction = settings.systemPrompt,
+                usePendantMic = false
+            )
+            return
+        }
+
+        // Release built-in phone mic if active so Gemini Live can capture with AEC cleanly
+        resumePhoneMicAfterLive = app.bleManager.pausePhoneMicForLive()
+
+        // Flush any in-progress ambient caption before switching to 2-way voice
+        app.transcriber.finalizeNow()
+        app.transcriber.setPaused(true)
+        // Ensure pendant hardware is unmuted & blue LED is on during Gemini Live voice
+        app.bleManager.setHardwarePaused(false)
+
+        // Provide live on-the-fly local recording tools + on-device calendar/contacts + direct cloud (M365/Google) + MCP tools
+        val memoryTools = RecordingMemoryTools(app.database.transcriptDao())
+        val deviceTools = DeviceIntegrationTools(app)
+        val deviceDecls = deviceTools.buildFunctionDeclarations()
+        val directDecls = app.directCloudTools.buildFunctionDeclarations()
+        val mcpServers = app.mcpRepository.getServers()
+        val mcpBindings = McpGeminiBridge.buildBindings(mcpServers)
+        val mcpBindingMap = mcpBindings.associateBy { it.geminiFunctionName }
+
+        // Merge local RecordingMemoryTools + DeviceIntegrationTools + DirectCloudTools + MCP tool declarations
+        val mergedDeclarations = JSONArray()
+        val localDecls = memoryTools.buildToolsJsonArray()
+            .optJSONObject(0)
+            ?.optJSONArray("functionDeclarations")
+        if (localDecls != null) {
+            for (i in 0 until localDecls.length()) {
+                mergedDeclarations.put(localDecls.getJSONObject(i))
+            }
+        }
+        deviceDecls.forEach { decl ->
+            mergedDeclarations.put(decl)
+        }
+        directDecls.forEach { decl ->
+            mergedDeclarations.put(decl)
+        }
+        mcpBindings.forEach { binding ->
+            mergedDeclarations.put(binding.declaration)
+        }
+        val combinedTools = JSONArray().put(
+            JSONObject().put("functionDeclarations", mergedDeclarations)
+        )
+
+        val recent = app.database.transcriptDao().getRecent(limit = 5)
+        val contextBlock = buildString {
+            append("\n\n")
+            append(McpTimeZoneLocalizer.formatCurrentLocalContext())
+            append("\n\n")
+            append(RecordingMemoryTools.TOOL_SYSTEM_GUIDANCE)
+            if (deviceDecls.isNotEmpty()) {
+                append("\n\n")
+                append(DeviceIntegrationTools.TOOL_SYSTEM_GUIDANCE)
+            }
+            if (directDecls.isNotEmpty()) {
+                append("\n\n")
+                append(DirectCloudTools.TOOL_SYSTEM_GUIDANCE)
+            }
+            if (mcpBindings.isNotEmpty()) {
+                val serverNames = mcpBindings.map { it.serverName }.distinct().joinToString(", ")
+                append(
+                    "\n\nYou also have live external MCP tools connected from: $serverNames " +
+                        "(${mcpBindings.size} tools available, e.g. ${mcpBindings.take(6).joinToString(", ") { it.geminiFunctionName }}). " +
+                        "Use these tools directly whenever the user asks about their emails, calendar, schedule, or connected accounts!"
+                )
+            }
+            if (recent.isNotEmpty()) {
+                append("\n\nSnapshot of the most recent recorded notes (use tools to search older ones or read full transcripts):\n")
+                recent.forEach { item ->
+                    val summaryOrText = item.summary ?: item.transcript.take(280)
+                    append("- [ID ${item.id} | ${item.category}] ${item.title ?: "Note"}: $summaryOrText\n")
+                }
+            }
+        }
+
+        val usePendantMic = settings.usePendantMicForLive &&
+            !app.bleManager.isUsingPhoneMic.value &&
+            (app.bleManager.connectionState.value == BleConnectionState.STREAMING ||
+                app.bleManager.connectionState.value == BleConnectionState.CONNECTED)
+
+        app.liveSession.start(
+            apiKey = settings.geminiApiKey,
+            model = settings.liveModel,
+            voiceName = settings.liveVoice,
+            systemInstruction = settings.systemPrompt + contextBlock,
+            usePendantMic = usePendantMic,
+            tools = combinedTools,
+            onExecuteTool = { name, args ->
+                val mcpBinding = mcpBindingMap[name]
+                when {
+                    mcpBinding != null -> {
+                        app.mcpClient.callTool(
+                            serverId = mcpBinding.serverId,
+                            toolName = mcpBinding.originalToolName,
+                            arguments = args
+                        ).getOrElse { err ->
+                            JSONObject().put("error", err.message ?: "MCP tool call failed")
+                        }
+                    }
+                    app.directCloudTools.handlesTool(name) -> {
+                        app.directCloudTools.executeTool(name, args)
+                    }
+                    deviceTools.handlesTool(name) -> {
+                        deviceTools.executeTool(name, args)
+                    }
+                    else -> {
+                        memoryTools.executeTool(name, args)
+                    }
+                }
+            }
+        )
+    }
+
+    private suspend fun summarizeTranscriptById(id: Long) {
+        if (!inFlightSummaryIds.add(id)) return
+        try {
+            val dao = app.database.transcriptDao()
+            val entry = dao.getById(id) ?: return
+            val settings = app.settingsRepository.getSettings()
+
+            if (settings.geminiApiKey.isBlank()) {
+                dao.updateStatus(id, SummaryStatus.NO_API_KEY, "Add Gemini API key in Settings")
+                return
+            }
+
+            val backoffSeconds = intArrayOf(5, 15, 30, 60)
+            val maxAttempts = backoffSeconds.size + 1 // 5 total attempts
+
+            for (attempt in 1..maxAttempts) {
+                if (attempt == 1) {
+                    dao.updateStatus(id, SummaryStatus.SUMMARIZING, null)
+                } else {
+                    dao.updateStatus(
+                        id,
+                        SummaryStatus.RETRYING,
+                        "Retrying with Gemini (attempt $attempt of $maxAttempts)..."
+                    )
+                }
+
+                val voiceProfiles = app.voiceProfileRepository.getProfiles()
+                val result = app.summarizer.summarize(
+                    transcript = entry.transcript,
+                    apiKey = settings.geminiApiKey,
+                    model = settings.summaryModel,
+                    audioFilePath = entry.audioFilePath,
+                    voiceProfiles = voiceProfiles
+                )
+
+                val summary = result.getOrNull()
+                if (summary != null) {
+                    app.usageTracker.recordSummaryUsage(
+                        model = settings.summaryModel,
+                        inputTokens = summary.inputTokens,
+                        outputTokens = summary.outputTokens
+                    )
+                    // Preserve user's manually assigned category if they already changed it from Uncategorized
+                    val latest = dao.getById(id) ?: entry
+                    val finalCategory = if (latest.category != "Uncategorized" && latest.category.isNotBlank()) {
+                        latest.category
+                    } else {
+                        summary.category
+                    }
+                    val finalTagsJson = if (!latest.tagsJson.isNullOrBlank() && latest.tags().isNotEmpty()) {
+                        latest.tagsJson
+                    } else {
+                        summary.tagsJson()
+                    }
+                    val finalTranscript = summary.formattedTranscript?.takeIf { it.isNotBlank() } ?: latest.transcript
+                    dao.updateSummary(
+                        id = id,
+                        transcript = finalTranscript,
+                        title = summary.title,
+                        summary = summary.summary,
+                        keyPointsJson = summary.keyPointsJson(),
+                        actionItemsJson = summary.actionItemsJson(),
+                        category = finalCategory,
+                        tagsJson = finalTagsJson,
+                        isLowSubstance = summary.isLowSubstance,
+                        speakerSegmentsJson = summary.speakerSegmentsJson() ?: latest.speakerSegmentsJson,
+                        status = SummaryStatus.DONE,
+                        errorMessage = null
+                    )
+                    return
+                }
+
+                val err = result.exceptionOrNull()
+                val shouldRetry = err is RetryableGeminiException && attempt < maxAttempts
+                if (shouldRetry) {
+                    val waitSec = backoffSeconds[attempt - 1]
+                    Log.w(TAG, "Gemini busy for transcript #$id; waiting ${waitSec}s before retry ${attempt + 1}/$maxAttempts")
+                    dao.updateStatus(
+                        id,
+                        SummaryStatus.RETRYING,
+                        "Gemini is busy — retrying (${attempt + 1}/$maxAttempts) in ${waitSec}s..."
+                    )
+                    delay(waitSec * 1000L)
+                } else {
+                    val friendlyMsg = if (err is RetryableGeminiException) {
+                        "Gemini stayed busy after $maxAttempts tries — tap Summarize to retry"
+                    } else {
+                        err?.message ?: "Summarization failed"
+                    }
+                    dao.updateStatus(id, SummaryStatus.ERROR, friendlyMsg)
+                    return
+                }
+            }
+        } finally {
+            inFlightSummaryIds.remove(id)
+        }
+    }
+
+    private fun startPeriodicCleanupLoop() {
+        serviceScope.launch {
+            while (isActive) {
+                runExpiredLowSubstanceCleanup(app)
+                // Re-check every 6 hours while the always-on service is running
+                delay(6 * 60 * 60 * 1000L)
+            }
+        }
+    }
+
+    private fun startForegroundSafely(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val hasBtConnect = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasBtConnect) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                }
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasMic) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+            } else {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            }
+            startForeground(NOTIFICATION_ID, notification, type)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification(contentText: String, isLiveActive: Boolean, isPaused: Boolean = false) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification(contentText, isLiveActive, isPaused))
+    }
+
+    private fun buildNotification(
+        contentText: String,
+        isLiveActive: Boolean,
+        isPaused: Boolean = false
+    ): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val toggleLiveIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, OmiForegroundService::class.java).apply { action = ACTION_TOGGLE_LIVE },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val togglePauseIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, OmiForegroundService::class.java).apply { action = ACTION_TOGGLE_PAUSE_LISTENING },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, OmiForegroundService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val title = when {
+            isLiveActive -> "Harkenizer • Gemini Live Active"
+            isPaused -> "Harkenizer • Paused"
+            else -> "Harkenizer Always-On"
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(contentText)
+            .setSmallIcon(R.drawable.ic_harkenizer_notification)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openAppIntent)
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                if (isPaused) "Resume" else "Pause",
+                togglePauseIntent
+            )
+            .addAction(
+                android.R.drawable.ic_btn_speak_now,
+                if (isLiveActive) "End Gemini" else "Talk to Gemini",
+                toggleLiveIntent
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Stop",
+                stopIntent
+            )
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Harkenizer Always-On Service",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Keeps your Omi pendant connected for always-on transcription and Gemini Live"
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Harkenizer::AlwaysOnWakeLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to acquire wake lock: ${e.message}")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
+    companion object {
+        private const val TAG = "OmiForegroundService"
+        private const val CHANNEL_ID = "harkenizer_always_on"
+        private const val NOTIFICATION_ID = 1001
+
+        const val ACTION_START = "com.harkenizer.app.ACTION_START"
+        const val ACTION_STOP = "com.harkenizer.app.ACTION_STOP"
+        const val ACTION_TOGGLE_LIVE = "com.harkenizer.app.ACTION_TOGGLE_LIVE"
+        const val ACTION_TOGGLE_PAUSE_LISTENING = "com.harkenizer.app.ACTION_TOGGLE_PAUSE_LISTENING"
+        const val ACTION_FINALIZE_NOW = "com.harkenizer.app.ACTION_FINALIZE_NOW"
+        const val ACTION_RETRY_SUMMARY = "com.harkenizer.app.ACTION_RETRY_SUMMARY"
+        const val ACTION_CONNECT_DEVICE = "com.harkenizer.app.ACTION_CONNECT_DEVICE"
+
+        const val EXTRA_TRANSCRIPT_ID = "extra_transcript_id"
+        const val EXTRA_DEVICE_ADDRESS = "extra_device_address"
+        const val EXTRA_DEVICE_NAME = "extra_device_name"
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _isListeningPaused = MutableStateFlow(false)
+        val isListeningPaused: StateFlow<Boolean> = _isListeningPaused.asStateFlow()
+
+        fun togglePauseListening(context: Context) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_TOGGLE_PAUSE_LISTENING
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun start(context: Context) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+
+        fun toggleGeminiLive(context: Context) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_TOGGLE_LIVE
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun finalizeNow(context: Context) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_FINALIZE_NOW
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun retrySummary(context: Context, transcriptId: Long) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_RETRY_SUMMARY
+                putExtra(EXTRA_TRANSCRIPT_ID, transcriptId)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun connectDevice(context: Context, address: String, name: String) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_CONNECT_DEVICE
+                putExtra(EXTRA_DEVICE_ADDRESS, address)
+                putExtra(EXTRA_DEVICE_NAME, name)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        /**
+         * Deletes unstarred low-substance recordings (and their audio files) older than
+         * the user's configured retention period. Starred items are always protected.
+         */
+        suspend fun runExpiredLowSubstanceCleanup(app: HarkenizerApp): Int {
+            val settings = app.settingsRepository.getSettings()
+            if (!settings.autoDeleteLowSubstance) return 0
+
+            val retentionMs = settings.lowSubstanceRetentionDays.coerceAtLeast(1) * 86_400_000L
+            val cutoffMs = System.currentTimeMillis() - retentionMs
+            val dao = app.database.transcriptDao()
+            val expired = dao.getExpiredLowSubstance(cutoffMs)
+
+            for (item in expired) {
+                if (app.audioPlayer.playbackState.value.activeId == item.id) {
+                    app.audioPlayer.stop()
+                }
+                item.audioFilePath?.let { path ->
+                    try {
+                        File(path).delete()
+                    } catch (_: Exception) {
+                    }
+                }
+                dao.deleteById(item.id)
+            }
+            if (expired.isNotEmpty()) {
+                Log.i(TAG, "Auto-deleted ${expired.size} expired low-substance recording(s)")
+            }
+            return expired.size
+        }
+    }
+}

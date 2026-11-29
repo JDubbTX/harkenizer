@@ -1,0 +1,47 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle electric cyan-white outer halo behind the dashed ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2867E8F9"
+        android:strokeWidth="4.2"
+        android:pathData="M54,26 A28,28 0 1,1 53.99,26 Z" />
+
+    <!-- Outer dashed ring: 12 rounded pure-white dashes -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:pathData="M81.85,56.93 A28,28 0 0,1 79.58,65.39 M76.65,70.46 A28,28 0 0,1 70.46,76.65 M65.39,79.58 A28,28 0 0,1 56.93,81.85 M51.07,81.85 A28,28 0 0,1 42.61,79.58 M37.54,76.65 A28,28 0 0,1 31.35,70.46 M28.42,65.39 A28,28 0 0,1 26.15,56.93 M26.15,51.07 A28,28 0 0,1 28.42,42.61 M31.35,37.54 A28,28 0 0,1 37.54,31.35 M42.61,28.42 A28,28 0 0,1 51.07,26.15 M56.93,26.15 A28,28 0 0,1 65.39,28.42 M70.46,31.35 A28,28 0 0,1 76.65,37.54 M79.58,42.61 A28,28 0 0,1 81.85,51.07" />
+
+    <!-- Inner staggered dashed ring: 12 subtle luminous white dashes -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#B8FFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M74.86,62.43 A22.5,22.5 0 0,1 71.73,67.85 M67.85,71.73 A22.5,22.5 0 0,1 62.43,74.86 M57.13,76.28 A22.5,22.5 0 0,1 50.87,76.28 M45.57,74.86 A22.5,22.5 0 0,1 40.15,71.73 M36.27,67.85 A22.5,22.5 0 0,1 33.14,62.43 M31.72,57.13 A22.5,22.5 0 0,1 31.72,50.87 M33.14,45.57 A22.5,22.5 0 0,1 36.27,40.15 M40.15,36.27 A22.5,22.5 0 0,1 45.57,33.14 M50.87,31.72 A22.5,22.5 0 0,1 57.13,31.72 M62.43,33.14 A22.5,22.5 0 0,1 67.85,36.27 M71.73,40.15 A22.5,22.5 0 0,1 74.86,45.57 M76.28,50.87 A22.5,22.5 0 0,1 76.28,57.13" />
+
+    <!-- Subtle glow stroke behind the centerpiece H -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#4067E8F9"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round"
+        android:pathData="M41.0,68.0 L41.0,40.0 L46.2,40.0 L46.2,51.4 L61.8,51.4 L61.8,40.0 L67.0,40.0 L67.0,68.0 L61.8,68.0 L61.8,56.6 L46.2,56.6 L46.2,68.0 Z" />
+
+    <!-- Bold geometric pure-white H inside the dashed ring -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M41.0,68.0 L41.0,40.0 L46.2,40.0 L46.2,51.4 L61.8,51.4 L61.8,40.0 L67.0,40.0 L67.0,68.0 L61.8,68.0 L61.8,56.6 L46.2,56.6 L46.2,68.0 Z" />
+
+    <!-- Acoustic pulse bars above and below the H crossbar -->
+    <path
+        android:fillColor="#E667E8F9"
+        android:pathData="M52.3,43.0 L55.7,43.0 L55.7,48.2 L52.3,48.2 Z M52.3,59.8 L55.7,59.8 L55.7,65.0 L52.3,65.0 Z" />
+</vector>

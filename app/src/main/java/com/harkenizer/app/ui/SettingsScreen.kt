@@ -1,0 +1,1539 @@
+package com.harkenizer.app.ui
+
+import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BluetoothAudio
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.EventAvailable
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.harkenizer.app.ble.BleConnectionState
+import com.harkenizer.app.data.AppSettings
+import com.harkenizer.app.data.ColorTheme
+import com.harkenizer.app.data.RecordingStorageItem
+import com.harkenizer.app.data.StorageSortBy
+import com.harkenizer.app.data.ThemeMode
+import com.harkenizer.app.data.formatDurationShort
+import com.harkenizer.app.data.formatHumanBytes
+import com.harkenizer.app.data.sortStorageItems
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import com.harkenizer.app.gemini.VoicePreviewState
+import com.harkenizer.app.integrations.DeviceIntegrationTools
+import com.harkenizer.app.integrations.SyncedCalendarInfo
+import com.harkenizer.app.stt.ModelStatus
+import com.harkenizer.app.ui.settings.AddMcpServerDialog
+import com.harkenizer.app.ui.settings.ConnectorsSectionContent
+import com.harkenizer.app.ui.settings.McpServerRow
+import com.harkenizer.app.ui.settings.RecordVoiceProfileDialog
+import com.harkenizer.app.ui.settings.VoiceProfileRow
+import com.harkenizer.app.ui.theme.colorThemeSwatches
+import com.harkenizer.app.voice.VoiceProfile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SettingsScreen(
+    viewModel: OmiViewModel,
+    onOpenBatterySettings: () -> Unit,
+    onOpenUsageDialog: () -> Unit,
+    onBack: () -> Unit
+) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val usage by viewModel.usage.collectAsStateWithLifecycle()
+    val modelStatus by viewModel.modelStatus.collectAsStateWithLifecycle()
+    val serviceRunning by viewModel.serviceRunning.collectAsStateWithLifecycle()
+    val apiKeyTestState by viewModel.apiKeyTestState.collectAsStateWithLifecycle()
+    val voicePreviewState by viewModel.voicePreviewState.collectAsStateWithLifecycle()
+    val mcpServers by viewModel.mcpServers.collectAsStateWithLifecycle()
+    val mcpBusyServerId by viewModel.mcpBusyServerId.collectAsStateWithLifecycle()
+    val voiceProfiles by viewModel.voiceProfiles.collectAsStateWithLifecycle()
+    val voiceRecorderState by viewModel.voiceRecorderState.collectAsStateWithLifecycle()
+    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val storageSummary by viewModel.recordingStorageSummary.collectAsStateWithLifecycle()
+    val digestGenState by viewModel.digestGenerationState.collectAsStateWithLifecycle()
+    val directIntegrations by viewModel.directIntegrations.collectAsStateWithLifecycle()
+    val directAuthBusy by viewModel.directAuthBusy.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    var apiKeyDraft by remember { mutableStateOf(settings.geminiApiKey) }
+    var showApiKey by remember { mutableStateOf(false) }
+    var showSetupSteps by remember { mutableStateOf(settings.geminiApiKey.isBlank()) }
+    var promptDraft by remember { mutableStateOf(settings.systemPrompt) }
+    var showAddMcpDialog by remember { mutableStateOf(false) }
+    var showVoiceRecorderDialog by remember { mutableStateOf(false) }
+    var redoingProfile by remember { mutableStateOf<VoiceProfile?>(null) }
+    var renamingProfile by remember { mutableStateOf<VoiceProfile?>(null) }
+    var deletingProfile by remember { mutableStateOf<VoiceProfile?>(null) }
+    var storageSortBy by remember { mutableStateOf(StorageSortBy.FILE_SIZE) }
+    var storageSortDescending by remember { mutableStateOf(true) }
+    var showAllStorageItems by remember { mutableStateOf(false) }
+    var deletingStorageItem by remember { mutableStateOf<RecordingStorageItem?>(null) }
+
+    val deviceTools = remember(context) { DeviceIntegrationTools(context) }
+    var hasCalendarPerm by remember { mutableStateOf(deviceTools.hasCalendarPermission()) }
+    var hasContactsPerm by remember { mutableStateOf(deviceTools.hasContactsPermission()) }
+    var syncedCalendars by remember { mutableStateOf<List<SyncedCalendarInfo>>(emptyList()) }
+
+    val integrationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasCalendarPerm = deviceTools.hasCalendarPermission()
+        hasContactsPerm = deviceTools.hasContactsPermission()
+    }
+
+    LaunchedEffect(hasCalendarPerm) {
+        syncedCalendars = if (hasCalendarPerm) {
+            withContext(Dispatchers.IO) { deviceTools.listSyncedCalendars() }
+        } else {
+            emptyList()
+        }
+    }
+    var expandedSections by remember {
+        mutableStateOf(
+            if (settings.geminiApiKey.isBlank()) setOf("gemini_api") else emptySet()
+        )
+    }
+
+    fun toggleSection(key: String) {
+        expandedSections = if (key in expandedSections) {
+            expandedSections - key
+        } else {
+            expandedSections + key
+        }
+    }
+
+    LaunchedEffect(settings.geminiApiKey) {
+        if (apiKeyDraft.isBlank() && settings.geminiApiKey.isNotBlank()) {
+            apiKeyDraft = settings.geminiApiKey
+        }
+    }
+    LaunchedEffect(apiKeyTestState) {
+        if (apiKeyTestState is ApiKeyTestState.Valid) {
+            showSetupSteps = false
+        }
+    }
+    LaunchedEffect(settings.systemPrompt) {
+        if (promptDraft.isBlank() && settings.systemPrompt.isNotBlank()) {
+            promptDraft = settings.systemPrompt
+        }
+    }
+
+    fun openUrl(url: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(context, "Could not open browser for $url", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back to Live"
+                        )
+                    }
+                    Text(
+                        text = "Settings",
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                CornerUsagePieBadge(usage = usage, onClick = onOpenUsageDialog)
+            }
+        }
+
+        // 0. Appearance (Brightness Mode + 5 Color Themes)
+        item {
+            val isDarkNow = when (settings.themeMode) {
+                ThemeMode.SYSTEM -> isSystemInDarkTheme()
+                ThemeMode.LIGHT -> false
+                ThemeMode.DARK -> true
+            }
+            SettingsSectionCard(
+                title = "Appearance",
+                subtitle = "${settings.themeMode.label} • ${settings.colorTheme.label}",
+                icon = Icons.Rounded.Palette,
+                expanded = "appearance" in expandedSections,
+                onToggle = { toggleSection("appearance") }
+            ) {
+                Text(
+                    text = "Brightness",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ThemeMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.themeMode == mode,
+                            onClick = { viewModel.setThemeMode(mode) },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                Text(
+                    text = "Color Theme",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ColorTheme.entries.forEach { palette ->
+                        val (primarySwatch, secondarySwatch) = colorThemeSwatches(palette, isDarkNow)
+                        FilterChip(
+                            selected = settings.colorTheme == palette,
+                            onClick = { viewModel.setColorTheme(palette) },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(primarySwatch),
+                                    contentAlignment = Alignment.BottomEnd
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(secondarySwatch)
+                                    )
+                                }
+                            },
+                            label = { Text(palette.label) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 1. Guided Google Gemini API Key Setup Card
+        item {
+            val apiSubtitle = when {
+                apiKeyTestState is ApiKeyTestState.Valid -> "Connected & verified"
+                settings.geminiApiKey.isNotBlank() -> "API key saved"
+                else -> "Setup required — paste API key"
+            }
+            SettingsSectionCard(
+                title = "Google Gemini API",
+                subtitle = apiSubtitle,
+                icon = Icons.Rounded.Key,
+                expanded = "gemini_api" in expandedSections,
+                onToggle = { toggleSection("gemini_api") }
+            ) {
+                // Status indicator when already configured
+                if (settings.geminiApiKey.isNotBlank() || apiKeyTestState is ApiKeyTestState.Valid) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (apiKeyTestState is ApiKeyTestState.Valid) {
+                                    "Connected & verified with Google Gemini"
+                                } else {
+                                    "Gemini API key saved"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showSetupSteps = !showSetupSteps }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (showSetupSteps) "Hide guide" else "Guide",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Icon(
+                                imageVector = if (showSetupSteps) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Guided 3-step instructions with direct clickable links
+                AnimatedVisibility(visible = showSetupSteps || settings.geminiApiKey.isBlank()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        GuidedStepRow(
+                            stepNumber = "1",
+                            title = "Open Google AI Studio & sign in",
+                            body = "Use your Google account — Google AI Pro plans include monthly Google Developer Program API credits you can claim in AI Studio."
+                        )
+
+                        FilledTonalButton(
+                            onClick = { openUrl("https://aistudio.google.com/apikey") },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Open Google AI Studio (Get API Key)", fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.width(6.dp))
+                            Icon(
+                                Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        TextButton(
+                            onClick = { openUrl("https://developers.google.com/program/plans-and-pricing") },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Learn about Google AI Pro monthly API credits")
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+
+                        GuidedStepRow(
+                            stepNumber = "2",
+                            title = "Create & copy your API key",
+                            body = "Tap \"Create API key\" in Google AI Studio and copy the code (it starts with AIza...)."
+                        )
+
+                        GuidedStepRow(
+                            stepNumber = "3",
+                            title = "Paste & verify below",
+                            body = "Tap Paste below, then tap Save & Verify Key to test your connection."
+                        )
+                    }
+                }
+
+                // Key input field + one-tap Paste button
+                OutlinedTextField(
+                    value = apiKeyDraft,
+                    onValueChange = {
+                        apiKeyDraft = it
+                        viewModel.resetApiKeyTestState()
+                    },
+                    label = { Text("Gemini API Key") },
+                    placeholder = { Text("AIza...") },
+                    singleLine = true,
+                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    val pasted = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                                    if (!pasted.isNullOrBlank()) {
+                                        apiKeyDraft = pasted
+                                        viewModel.resetApiKeyTestState()
+                                        Toast.makeText(context, "Pasted from clipboard", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste API key")
+                            }
+                            IconButton(onClick = { showApiKey = !showApiKey }) {
+                                Icon(
+                                    imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = "Toggle visibility"
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // Live verification error message
+                if (apiKeyTestState is ApiKeyTestState.Invalid) {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = (apiKeyTestState as ApiKeyTestState.Invalid).message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = { viewModel.saveAndVerifyGeminiApiKey(apiKeyDraft) },
+                    enabled = apiKeyTestState !is ApiKeyTestState.Testing,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (apiKeyTestState is ApiKeyTestState.Testing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Checking connection...")
+                    } else {
+                        Text(
+                            if (apiKeyTestState is ApiKeyTestState.Valid && apiKeyDraft.trim() == settings.geminiApiKey) {
+                                "Verified & Saved ✓"
+                            } else {
+                                "Save & Verify Key"
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Gemini Models & Voice
+        item {
+            SettingsSectionCard(
+                title = "Gemini Models & Live Voice",
+                subtitle = "${settings.summaryModel} • ${settings.liveVoice}",
+                icon = Icons.Rounded.AutoAwesome,
+                expanded = "models" in expandedSections,
+                onToggle = { toggleSection("models") }
+            ) {
+                Text("Summarization Model", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppSettings.AVAILABLE_SUMMARY_MODELS.forEach { model ->
+                        FilterChip(
+                            selected = settings.summaryModel == model,
+                            onClick = { viewModel.setSummaryModel(model) },
+                            label = { Text(model) }
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                Text("Gemini Live 2-Way Voice Model", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppSettings.AVAILABLE_LIVE_MODELS.forEach { model ->
+                        FilterChip(
+                            selected = settings.liveModel == model,
+                            onClick = { viewModel.setLiveModel(model) },
+                            label = { Text(model) }
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Gemini Spoken Voice",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
+                        text = when (val vp = voicePreviewState) {
+                            is VoicePreviewState.Loading -> "Loading ${vp.voiceName}..."
+                            is VoicePreviewState.Playing -> "Playing ${vp.voiceName}..."
+                            is VoicePreviewState.Error -> "Preview unavailable"
+                            VoicePreviewState.Idle -> "Tap a voice to hear sample"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppSettings.AVAILABLE_VOICES.forEach { voice ->
+                        val isLoadingThis = voicePreviewState is VoicePreviewState.Loading &&
+                            (voicePreviewState as VoicePreviewState.Loading).voiceName == voice
+                        val isPlayingThis = voicePreviewState is VoicePreviewState.Playing &&
+                            (voicePreviewState as VoicePreviewState.Playing).voiceName == voice
+
+                        FilterChip(
+                            selected = settings.liveVoice == voice,
+                            onClick = { viewModel.setLiveVoice(voice) },
+                            leadingIcon = {
+                                if (isLoadingThis) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.VolumeUp,
+                                        contentDescription = "Preview $voice",
+                                        tint = if (isPlayingThis) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            },
+                            label = { Text(voice) }
+                        )
+                    }
+                }
+                if (voicePreviewState is VoicePreviewState.Error) {
+                    Text(
+                        text = (voicePreviewState as VoicePreviewState.Error).message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
+
+        // 2b. Remote MCP Servers (External Tools like Microsoft 365 Mail & Calendar)
+        item {
+            val enabledServers = mcpServers.count { it.enabled }
+            val totalTools = mcpServers.filter { it.enabled }.sumOf { it.cachedTools.size }
+            val mcpSubtitle = when {
+                mcpServers.isEmpty() -> "None configured"
+                totalTools > 0 -> "$enabledServers active • $totalTools tools"
+                else -> "${mcpServers.size} server(s) configured"
+            }
+            SettingsSectionCard(
+                title = "MCP Servers (External Tools)",
+                subtitle = mcpSubtitle,
+                icon = Icons.Rounded.Extension,
+                expanded = "mcp" in expandedSections,
+                onToggle = { toggleSection("mcp") }
+            ) {
+                Text(
+                    text = "Connect remote Streamable HTTP MCP servers (such as Microsoft 365 Mail & Calendar) so Gemini Live can look up your emails, schedule, and tools on the fly during 2-way voice conversations.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (mcpServers.isEmpty()) {
+                    Text(
+                        text = "No MCP servers configured yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    mcpServers.forEach { server ->
+                        McpServerRow(
+                            server = server,
+                            isBusy = mcpBusyServerId == server.id,
+                            onToggleEnabled = { viewModel.toggleMcpServerEnabled(server.id, it) },
+                            onSignIn = {
+                                viewModel.startMcpOAuth(
+                                    serverId = server.id,
+                                    onOAuthUrlReady = { url -> openUrl(url) },
+                                    onMessage = { msg -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
+                                )
+                            },
+                            onRefreshTools = {
+                                viewModel.refreshMcpTools(server.id) { msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onDelete = { viewModel.deleteMcpServer(server.id) }
+                        )
+                    }
+                }
+
+                FilledTonalButton(
+                    onClick = { showAddMcpDialog = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add MCP Server", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // 2b-2. Unified Claude-Style Connectors (Google, Microsoft 365 & On-Device Calendar/Contacts)
+        item {
+            val activeNames = buildList {
+                if (directIntegrations.google.isSignedIn && directIntegrations.google.enabled) add("Google")
+                if (directIntegrations.m365.isSignedIn && directIntegrations.m365.enabled) add("Microsoft 365")
+                if (hasCalendarPerm) add("Phone Calendar")
+                if (hasContactsPerm) add("Contacts")
+            }
+            val connectorsSubtitle = if (activeNames.isEmpty()) {
+                "Tap to connect Google, M365, or phone"
+            } else {
+                activeNames.joinToString(" • ")
+            }
+            SettingsSectionCard(
+                title = "Connectors",
+                subtitle = connectorsSubtitle,
+                icon = Icons.Rounded.Cloud,
+                expanded = "connectors" in expandedSections,
+                onToggle = { toggleSection("connectors") }
+            ) {
+                ConnectorsSectionContent(
+                    directIntegrations = directIntegrations,
+                    directAuthBusy = directAuthBusy,
+                    hasCalendarPerm = hasCalendarPerm,
+                    hasContactsPerm = hasContactsPerm,
+                    syncedCalendars = syncedCalendars,
+                    onStartGoogleSignIn = { id, secret ->
+                        viewModel.startGoogleSignIn(
+                            clientId = id,
+                            clientSecret = secret,
+                            onOAuthUrlReady = { url -> openUrl(url) },
+                            onMessage = { msg -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
+                        )
+                    },
+                    onSaveGoogleConfig = { id, secret -> viewModel.saveGoogleConfig(id, secret) },
+                    onToggleGoogleEnabled = { viewModel.setGoogleEnabled(it) },
+                    onSignOutGoogle = { viewModel.signOutGoogle() },
+                    onStartM365SignIn = { id ->
+                        viewModel.startM365SignIn(
+                            clientId = id,
+                            onOAuthUrlReady = { url -> openUrl(url) },
+                            onMessage = { msg -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
+                        )
+                    },
+                    onSaveM365Config = { id -> viewModel.saveM365ClientId(id) },
+                    onToggleM365Enabled = { viewModel.setM365Enabled(it) },
+                    onSignOutM365 = { viewModel.signOutM365() },
+                    onRequestPermissions = { perms -> integrationPermLauncher.launch(perms) },
+                    onOpenUrl = { url -> openUrl(url) }
+                )
+            }
+        }
+
+        // 2c. Voice Profiles (Speaker Recognition)
+        item {
+            val voiceSubtitle = when (voiceProfiles.size) {
+                0 -> "No voices enrolled yet"
+                1 -> "1 voice enrolled (${voiceProfiles.first().name})"
+                else -> "${voiceProfiles.size} voices enrolled"
+            }
+            SettingsSectionCard(
+                title = "Voice Profiles",
+                subtitle = voiceSubtitle,
+                icon = Icons.Rounded.RecordVoiceOver,
+                expanded = "voices" in expandedSections,
+                onToggle = { toggleSection("voices") }
+            ) {
+                Text(
+                    text = "Enroll people's voices by recording a short 5–10 second sample. Harkenizer automatically matches their voices and displays their names in transcriptions.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (voiceProfiles.isEmpty()) {
+                    Text(
+                        text = "No voice profiles saved yet. Add yourself or frequent contacts so their names appear automatically in transcripts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    voiceProfiles.forEach { profile ->
+                        val samplePlayId = -(profile.id.hashCode().toLong().let { if (it == 0L) 1L else kotlin.math.abs(it) })
+                        VoiceProfileRow(
+                            profile = profile,
+                            isPlaying = playbackState.activeId == samplePlayId && playbackState.isPlaying,
+                            onPlayPause = {
+                                viewModel.togglePlayVoiceSample(samplePlayId, profile.audioFilePath)
+                            },
+                            onRedo = {
+                                viewModel.cancelVoiceProfileRecording()
+                                redoingProfile = profile
+                                showVoiceRecorderDialog = true
+                            },
+                            onRename = { renamingProfile = profile },
+                            onDelete = { deletingProfile = profile }
+                        )
+                    }
+                }
+
+                FilledTonalButton(
+                    onClick = {
+                        viewModel.cancelVoiceProfileRecording()
+                        redoingProfile = null
+                        showVoiceRecorderDialog = true
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add Voice Profile", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // 3. Always-On Capture & Audio Preferences
+        item {
+            SettingsSectionCard(
+                title = "Always-On & Pendant",
+                subtitle = "${settings.silenceTimeoutSeconds}s silence • ${if (serviceRunning) "Service running" else "Service stopped"}",
+                icon = Icons.Rounded.BluetoothAudio,
+                expanded = "pendant" in expandedSections,
+                onToggle = { toggleSection("pendant") }
+            ) {
+                Text(
+                    text = "Auto-summarize after ${settings.silenceTimeoutSeconds}s of silence",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Slider(
+                    value = settings.silenceTimeoutSeconds.toFloat(),
+                    onValueChange = { viewModel.setSilenceTimeoutSeconds(it.toInt()) },
+                    valueRange = 4f..60f
+                )
+
+                ToggleRow(
+                    title = "Use Omi Pendant Mic for Gemini Live",
+                    subtitle = "Stream voice from the pendant during 2-way calls. Turn off to use the phone/earbud mic for hardware echo cancellation.",
+                    checked = settings.usePendantMicForLive,
+                    onCheckedChange = { viewModel.setUsePendantMicForLive(it) }
+                )
+
+                ToggleRow(
+                    title = "Auto-Reconnect to Paired Pendant",
+                    subtitle = "Automatically reconnect whenever your Omi pendant comes back into Bluetooth range.",
+                    checked = settings.autoReconnect,
+                    onCheckedChange = { viewModel.setAutoReconnect(it) }
+                )
+
+                ToggleRow(
+                    title = "Auto-Start on Phone Reboot",
+                    subtitle = "Restart the always-on background service automatically after your phone boots.",
+                    checked = settings.autoStartOnBoot,
+                    onCheckedChange = { viewModel.setAutoStartOnBoot(it) }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                OutlinedButton(
+                    onClick = onOpenBatterySettings,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Disable Battery Optimization (Recommended)")
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (serviceRunning) {
+                        OutlinedButton(
+                            onClick = { viewModel.stopService() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Stop Always-On Service")
+                        }
+                    } else {
+                        Button(
+                            onClick = { viewModel.ensureServiceStarted() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Start Always-On Service")
+                        }
+                    }
+                    if (settings.savedDeviceAddress.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { viewModel.forgetSavedDevice() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Forget Pendant")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3a-2. Daily & Weekly Summaries (Auto on first open + Manual now)
+        item {
+            val summarySubtitle = buildString {
+                append("Daily ")
+                append(if (settings.dailySummariesEnabled) "ON" else "OFF")
+                append(" • Weekly ")
+                append(if (settings.weeklySummariesEnabled) "ON" else "OFF")
+            }
+            SettingsSectionCard(
+                title = "Daily & Weekly Summaries",
+                subtitle = summarySubtitle,
+                icon = Icons.Rounded.Checklist,
+                expanded = "summaries" in expandedSections,
+                onToggle = { toggleSection("summaries") }
+            ) {
+                ToggleRow(
+                    title = "Daily summary",
+                    subtitle = "Automatically summarize yesterday's recordings & extract TODOs the first time you open Harkenizer each day.",
+                    checked = settings.dailySummariesEnabled,
+                    onCheckedChange = { viewModel.setDailySummariesEnabled(it) }
+                )
+
+                ToggleRow(
+                    title = "Weekly summary",
+                    subtitle = "Automatically summarize last week's recordings & extract TODOs the first time you open Harkenizer each week.",
+                    checked = settings.weeklySummariesEnabled,
+                    onCheckedChange = { viewModel.setWeeklySummariesEnabled(it) }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                val isBusy = digestGenState is DigestGenerationState.Generating
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { viewModel.generateCurrentDaySummary() },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Summarize Today")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.generateCurrentWeekSummary() },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("This Week")
+                    }
+                }
+
+                when (val st = digestGenState) {
+                    is DigestGenerationState.Generating -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = st.label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    is DigestGenerationState.Success -> {
+                        Text(
+                            text = st.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                    }
+                    is DigestGenerationState.Error -> {
+                        Text(
+                            text = st.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    DigestGenerationState.Idle -> Unit
+                }
+            }
+        }
+
+        // 3b. Auto-Cleanup & Recording Storage Management
+        item {
+            val totalSizeLabel = formatHumanBytes(storageSummary.totalBytes)
+            val storageSubtitle = if (settings.autoDeleteLowSubstance) {
+                "$totalSizeLabel • Auto-delete ${settings.lowSubstanceRetentionDays}d"
+            } else {
+                "$totalSizeLabel • Auto-delete off"
+            }
+            SettingsSectionCard(
+                title = "Smart Storage & Cleanup",
+                subtitle = storageSubtitle,
+                icon = Icons.Rounded.CleaningServices,
+                expanded = "storage" in expandedSections,
+                onToggle = { toggleSection("storage") }
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Total Recordings Size",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = totalSizeLabel,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "${storageSummary.totalRecordings} recordings",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = formatDurationShort(storageSummary.totalDurationSeconds),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                ToggleRow(
+                    title = "Auto-delete low-substance recordings",
+                    subtitle = "Automatically remove trivial chatter or noise recordings (and their transcripts) after the period below. Starred recordings are NEVER auto-deleted.",
+                    checked = settings.autoDeleteLowSubstance,
+                    onCheckedChange = { viewModel.setAutoDeleteLowSubstance(it) }
+                )
+
+                if (settings.autoDeleteLowSubstance) {
+                    val dayWord = if (settings.lowSubstanceRetentionDays == 1) "day" else "days"
+                    Text(
+                        text = "Auto-delete after ${settings.lowSubstanceRetentionDays} $dayWord",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Slider(
+                        value = settings.lowSubstanceRetentionDays.toFloat(),
+                        onValueChange = { viewModel.setLowSubstanceRetentionDays(it.toInt()) },
+                        valueRange = 1f..90f
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        viewModel.runLowSubstanceCleanupNow { count ->
+                            val msg = if (count == 0) {
+                                "No expired low-substance recordings to delete"
+                            } else {
+                                "Deleted $count expired low-substance recording(s)"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Run Cleanup Now")
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                Text(
+                    text = "Manage Recordings",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                val sortedItems = remember(storageSummary.items, storageSortBy, storageSortDescending) {
+                    sortStorageItems(storageSummary.items, storageSortBy, storageSortDescending)
+                }
+
+                if (sortedItems.isEmpty()) {
+                    Text(
+                        text = "No recordings stored on this device yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        StorageSortBy.entries.forEach { option ->
+                            FilterChip(
+                                selected = storageSortBy == option,
+                                onClick = { storageSortBy = option },
+                                label = { Text(option.label) }
+                            )
+                        }
+                        val dirLabel = when {
+                            storageSortBy == StorageSortBy.FILE_SIZE && storageSortDescending -> "Largest"
+                            storageSortBy == StorageSortBy.FILE_SIZE && !storageSortDescending -> "Smallest"
+                            storageSortDescending -> "Longest"
+                            else -> "Shortest"
+                        }
+                        FilterChip(
+                            selected = true,
+                            onClick = { storageSortDescending = !storageSortDescending },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (storageSortDescending) Icons.Rounded.ArrowDownward else Icons.Rounded.ArrowUpward,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text(dirLabel) }
+                        )
+                    }
+
+                    val dateFormat = remember { SimpleDateFormat("MMM d", Locale.getDefault()) }
+                    val visibleItems = if (showAllStorageItems) sortedItems else sortedItems.take(10)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        visibleItems.forEach { item ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            if (item.isStarred) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Star,
+                                                    contentDescription = "Starred",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = item.title,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        val sizeStr = formatHumanBytes(item.fileSizeBytes)
+                                        val durStr = formatDurationShort(item.durationSeconds)
+                                        val dateStr = dateFormat.format(Date(item.timestampMs))
+                                        val lowTag = if (item.isLowSubstance) " • low-substance" else ""
+                                        Text(
+                                            text = "$sizeStr • $durStr • $dateStr$lowTag",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(onClick = { deletingStorageItem = item }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Delete recording",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (sortedItems.size > 10) {
+                        TextButton(
+                            onClick = { showAllStorageItems = !showAllStorageItems },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (showAllStorageItems) {
+                                    "Show less"
+                                } else {
+                                    "Show all (${sortedItems.size})"
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            deletingStorageItem?.let { item ->
+                AlertDialog(
+                    onDismissRequest = { deletingStorageItem = null },
+                    title = { Text("Delete Recording?") },
+                    text = {
+                        Text(
+                            "Permanently delete \"${item.title}\" (${formatHumanBytes(item.fileSizeBytes)}, ${formatDurationShort(item.durationSeconds)}) and its transcript?"
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                viewModel.deleteTranscript(item.id)
+                                deletingStorageItem = null
+                                Toast.makeText(context, "Deleted recording", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Text("Delete", color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { deletingStorageItem = null }) {
+                            Text("Cancel")
+                        }
+                    }
+                )
+            }
+        }
+
+        // 4. On-Device STT Model Management
+        item {
+            val sttSubtitle = when (modelStatus) {
+                is ModelStatus.Ready -> "Installed & ready offline"
+                is ModelStatus.Downloading -> "Downloading..."
+                is ModelStatus.Extracting -> "Extracting..."
+                is ModelStatus.Error -> "Download error"
+                is ModelStatus.NotDownloaded -> "Not downloaded"
+            }
+            SettingsSectionCard(
+                title = "On-Device Speech Model",
+                subtitle = sttSubtitle,
+                icon = Icons.Rounded.Memory,
+                expanded = "stt_model" in expandedSections,
+                onToggle = { toggleSection("stt_model") }
+            ) {
+                val statusLabel = when (modelStatus) {
+                    is ModelStatus.Ready -> "Installed & ready for offline always-on transcription"
+                    is ModelStatus.Downloading -> "Downloading..."
+                    is ModelStatus.Extracting -> "Extracting..."
+                    is ModelStatus.Error -> "Error: ${(modelStatus as ModelStatus.Error).message}"
+                    is ModelStatus.NotDownloaded -> "Not downloaded yet"
+                }
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (modelStatus is ModelStatus.Ready) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (modelStatus is ModelStatus.Ready) {
+                    OutlinedButton(
+                        onClick = { viewModel.deleteSttModel() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Remove Local Model (~102 MB)")
+                    }
+                } else {
+                    Button(
+                        onClick = { viewModel.downloadSttModel() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Download English Model (~102 MB)")
+                    }
+                }
+            }
+        }
+
+        // 5. Gemini Live Assistant Persona
+        item {
+            SettingsSectionCard(
+                title = "Gemini Live System Prompt",
+                subtitle = "Customize assistant personality",
+                icon = Icons.Rounded.Tune,
+                expanded = "system_prompt" in expandedSections,
+                onToggle = { toggleSection("system_prompt") }
+            ) {
+                OutlinedTextField(
+                    value = promptDraft,
+                    onValueChange = { promptDraft = it },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedButton(
+                    onClick = { viewModel.setSystemPrompt(promptDraft) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Save System Prompt")
+                }
+            }
+        }
+    }
+
+    if (showAddMcpDialog) {
+        AddMcpServerDialog(
+            onSave = { name, url, authType, bearerToken ->
+                showAddMcpDialog = false
+                viewModel.addMcpServer(
+                    name = name,
+                    url = url,
+                    authType = authType,
+                    staticBearerToken = bearerToken,
+                    onOAuthUrlReady = { authUrl -> openUrl(authUrl) },
+                    onMessage = { msg -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
+                )
+            },
+            onDismiss = { showAddMcpDialog = false }
+        )
+    }
+
+    if (showVoiceRecorderDialog) {
+        val pendantConnected = connectionState == BleConnectionState.STREAMING ||
+            connectionState == BleConnectionState.CONNECTED
+        RecordVoiceProfileDialog(
+            existingProfile = redoingProfile,
+            pendantConnected = pendantConnected,
+            recorderState = voiceRecorderState,
+            playbackState = playbackState,
+            onStartRecording = { usePendant -> viewModel.startVoiceProfileRecording(usePendant) },
+            onStopRecording = { viewModel.stopVoiceProfileRecording() },
+            onPlayTemp = { path ->
+                viewModel.togglePlayVoiceSample(OmiViewModel.VOICE_SAMPLE_PREVIEW_PLAYBACK_ID, path)
+            },
+            onSave = { name, tempPath, durSec ->
+                viewModel.saveRecordedVoiceProfile(
+                    existingProfileId = redoingProfile?.id,
+                    name = name,
+                    tempFilePath = tempPath,
+                    durationSeconds = durSec
+                ) { res ->
+                    res.onSuccess { saved ->
+                        Toast.makeText(
+                            context,
+                            if (redoingProfile != null) "Updated voice profile for ${saved.name}" else "Saved voice profile for ${saved.name}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        showVoiceRecorderDialog = false
+                        redoingProfile = null
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Could not save voice profile", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onDismiss = {
+                viewModel.cancelVoiceProfileRecording()
+                showVoiceRecorderDialog = false
+                redoingProfile = null
+            }
+        )
+    }
+
+    renamingProfile?.let { profile ->
+        var nameDraft by remember(profile.id) { mutableStateOf(profile.name) }
+        AlertDialog(
+            onDismissRequest = { renamingProfile = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text("Rename Voice Profile") },
+            text = {
+                OutlinedTextField(
+                    value = nameDraft,
+                    onValueChange = { nameDraft = it },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.renameVoiceProfile(profile.id, nameDraft)
+                        renamingProfile = null
+                    },
+                    enabled = nameDraft.trim().isNotEmpty()
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingProfile = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    deletingProfile?.let { profile ->
+        AlertDialog(
+            onDismissRequest = { deletingProfile = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text("Remove Voice Profile?") },
+            text = { Text("Remove \"${profile.name}\" and delete their saved voice sample? Existing transcripts will not be deleted.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteVoiceProfile(profile.id)
+                        deletingProfile = null
+                    }
+                ) {
+                    Text("Remove", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingProfile = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun GuidedStepRow(
+    stepNumber: String,
+    title: String,
+    body: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.primary,
+            shape = CircleShape,
+            modifier = Modifier.size(22.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = stepNumber,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsSectionCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        color = if (expanded) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = if (expanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

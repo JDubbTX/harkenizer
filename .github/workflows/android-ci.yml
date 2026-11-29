@@ -1,0 +1,47 @@
+name: Android CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Cache Sherpa-ONNX AAR
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: app/libs/sherpa-onnx-2.0.3.aar
+          key: sherpa-onnx-aar-2.0.3
+
+      - name: Download Sherpa-ONNX AAR if not cached
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        run: bash scripts/download-sherpa-aar.sh
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Run Debug Unit Tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Upload test report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/testDebugUnitTest/

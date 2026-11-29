@@ -1,0 +1,635 @@
+package com.harkenizer.app.gemini
+
+import android.util.Base64
+import android.util.Log
+import com.harkenizer.app.data.DefaultCategories
+import com.harkenizer.app.data.DigestPeriodType
+import com.harkenizer.app.data.TranscriptEntity
+import com.harkenizer.app.voice.SpeakerSegment
+import com.harkenizer.app.voice.VoiceProfile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+data class SummaryResult(
+    val title: String,
+    val summary: String,
+    val keyPoints: List<String>,
+    val actionItems: List<String>,
+    val category: String = "Other",
+    val tags: List<String> = emptyList(),
+    val isLowSubstance: Boolean = false,
+    val formattedTranscript: String? = null,
+    val speakerSegments: List<SpeakerSegment> = emptyList(),
+    val inputTokens: Int = 0,
+    val outputTokens: Int = 0
+) {
+    fun keyPointsJson(): String = JSONArray(keyPoints).toString()
+    fun actionItemsJson(): String = JSONArray(actionItems).toString()
+    fun tagsJson(): String = JSONArray(tags).toString()
+    fun speakerSegmentsJson(): String? =
+        speakerSegments.takeIf { it.isNotEmpty() }?.let { SpeakerSegment.listToJson(it) }
+}
+
+data class PeriodDigestResult(
+    val title: String,
+    val summary: String,
+    val highlights: List<String>,
+    val todoItems: List<String>,
+    val inputTokens: Int = 0,
+    val outputTokens: Int = 0
+)
+
+class RetryableGeminiException(message: String) : IllegalStateException(message)
+
+class QuotaExceededGeminiException(message: String) : IllegalStateException(message)
+
+/**
+ * Calls Google Gemini REST API to summarize, categorize, tag, assess substance,
+ * and produce a clean speaker-diarized script transcript (listening directly to the
+ * saved audio recording when available for accurate speaker identification).
+ */
+class GeminiSummarizer {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * Lightweight free check to verify that a user's Gemini API key is valid and active.
+     */
+    suspend fun verifyApiKey(apiKey: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val trimmed = apiKey.trim()
+        if (trimmed.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Please paste your Gemini API key first."))
+        }
+        val url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1&key=$trimmed"
+        val request = Request.Builder().url(url).get().build()
+        try {
+            client.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    Result.success(Unit)
+                } else {
+                    val bodyStr = response.body?.string().orEmpty()
+                    val apiMsg = parseGeminiError(bodyStr)
+                    val friendly = when {
+                        response.code == 400 || response.code == 403 ->
+                            "Key not accepted. Make sure you copied the full key starting with AIza..."
+                        !apiMsg.isNullOrBlank() -> apiMsg
+                        else -> "Verification failed (HTTP ${response.code})"
+                    }
+                    Result.failure(IllegalStateException(friendly))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("Network error: ${e.message ?: "check internet connection"}"))
+        }
+    }
+
+    suspend fun summarize(
+        transcript: String,
+        apiKey: String,
+        model: String,
+        audioFilePath: String? = null,
+        voiceProfiles: List<VoiceProfile> = emptyList()
+    ): Result<SummaryResult> = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Gemini API key is not set"))
+        }
+        if (transcript.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Transcript is empty"))
+        }
+
+        val audioFile = audioFilePath?.let { File(it) }?.takeIf {
+            it.exists() && it.length() in 1024L..MAX_INLINE_AUDIO_BYTES
+        }
+        val hasAudio = audioFile != null
+
+        // Attach enrolled Voice Profile reference clips when we have recording audio to match against
+        val attachedProfiles = if (hasAudio) {
+            var remainingBudget = MAX_TOTAL_PROFILE_AUDIO_BYTES
+            voiceProfiles.mapNotNull { profile ->
+                val f = File(profile.audioFilePath)
+                if (f.exists() && f.length() in 1024L..MAX_SINGLE_PROFILE_AUDIO_BYTES && f.length() <= remainingBudget) {
+                    remainingBudget -= f.length()
+                    profile to f
+                } else {
+                    null
+                }
+            }.take(MAX_VOICE_PROFILES)
+        } else {
+            emptyList()
+        }
+
+        val categoryList = DefaultCategories.ALL.joinToString(", ")
+
+        val sourceInstruction = when {
+            hasAudio && attachedProfiles.isNotEmpty() -> {
+                val names = attachedProfiles.joinToString(", ") { "\"${it.first.name}\"" }
+                "You are given ${attachedProfiles.size} KNOWN VOICE PROFILE reference audio clips ($names), " +
+                    "followed by the MAIN RECORDING to transcribe and summarize (plus a rough offline draft transcript for reference). " +
+                    "Listen carefully to the vocal characteristics (pitch, timbre, tone, cadence, accent) of each speaker in the MAIN RECORDING " +
+                    "and compare them against the KNOWN VOICE PROFILES."
+            }
+            hasAudio -> {
+                "Listen carefully to the attached audio recording (a rough offline draft transcript is also included for reference). " +
+                    "Use the actual voices in the audio to produce a clean, accurate, speaker-diarized script transcript."
+            }
+            else -> {
+                "Analyze the transcript below (captured by a wearable AI pendant or voice chat) and format it cleanly as a speaker-diarized script."
+            }
+        }
+
+        val voiceRecognitionRules = if (attachedProfiles.isNotEmpty()) {
+            val names = attachedProfiles.joinToString(", ") { "\"${it.first.name}\"" }
+            """
+            - VOICE RECOGNITION: You have enrolled voice samples for: $names. Whenever a voice in the MAIN RECORDING clearly matches one of these voice profiles, label EVERY turn by that speaker with that exact profile name (e.g. "${attachedProfiles.first().first.name}:").
+            - Only use a profile name when the voice genuinely matches. For any speaker whose voice does NOT match an enrolled profile, use "Speaker 1:", "Speaker 2:", etc. (keep "You:" / "Gemini:" if it is a Gemini Live chat).
+            """.trimIndent()
+        } else {
+            """
+            - Prefix EVERY turn with a speaker label followed by a colon (e.g., "Speaker 1:", "Speaker 2:", or real names if speakers are clearly named in the conversation; keep "You:" / "Gemini:" if it is a Gemini Live chat).
+            """.trimIndent()
+        }
+
+        val speakerSegmentsField = if (hasAudio) {
+            """
+              "speakerSegments": [
+                { "label": "Speaker 1", "startSec": 1.0, "endSec": 7.5 }
+              ],
+            """.trimIndent()
+        } else {
+            ""
+        }
+
+        val speakerSegmentsRule = if (hasAudio) {
+            """
+
+            Rules for "speakerSegments":
+            - Include one entry per distinct speaker label that appears in "formattedTranscript" (matching the exact label string without the colon).
+            - For each speaker, give startSec and endSec (in seconds from the start of the MAIN RECORDING) pointing to the single cleanest 4 to 9 second solo window where ONLY that speaker is talking with minimal background noise or overlap.
+            """.trimIndent()
+        } else {
+            ""
+        }
+
+        val prompt = """
+            $sourceInstruction
+            Return ONLY valid JSON with these exact fields:
+            {
+              "title": "Short 3-6 word title",
+              "summary": "Clear, concise 1-3 sentence summary of what was said",
+              "keyPoints": ["Concise key point 1", "Concise key point 2"],
+              "actionItems": ["Any specific task, reminder, or follow-up mentioned (empty array if none)"],
+              "category": "Pick the single best category from: $categoryList",
+              "tags": ["0 to 3 short lowercase tags describing topics, people, or projects"],
+              "isLowSubstance": false,
+              $speakerSegmentsField
+              "formattedTranscript": "Speaker 1: First line spoken...\nSpeaker 2: Reply from second speaker...\nSpeaker 1: Follow-up..."
+            }
+
+            Rules for "formattedTranscript":
+            - Format it like a clean dialogue script with one speaker turn per line, separated by \n.
+            $voiceRecognitionRules
+            - Distinguish different speakers accurately whenever the voice changes. If only one person speaks, break longer thoughts into clean paragraphs prefixed with their label.
+            - Fix obvious speech-to-text typos and add natural punctuation, while staying faithful to what was actually said.
+            $speakerSegmentsRule
+
+            Set "isLowSubstance" to true ONLY if the recording has little to no lasting value—such as accidental noise, garbled fragments, one-line greetings, brief small talk ("okay thanks", "see you later"), or filler chatter with no useful information, ideas, decisions, or tasks. Otherwise set it to false.
+
+            Draft Transcript:
+            $transcript
+        """.trimIndent()
+
+        val partsArray = JSONArray()
+        attachedProfiles.forEachIndexed { idx, (profile, profileFile) ->
+            try {
+                val b64 = Base64.encodeToString(profileFile.readBytes(), Base64.NO_WRAP)
+                partsArray.put(
+                    JSONObject().put(
+                        "text",
+                        "KNOWN VOICE PROFILE #${idx + 1} — Exact Name: \"${profile.name}\""
+                    )
+                )
+                partsArray.put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject().apply {
+                            put("mimeType", mimeTypeForFile(profileFile))
+                            put("data", b64)
+                        }
+                    )
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Skipping voice profile '${profile.name}': ${e.message}")
+            }
+        }
+        if (audioFile != null) {
+            try {
+                if (attachedProfiles.isNotEmpty()) {
+                    partsArray.put(
+                        JSONObject().put(
+                            "text",
+                            "MAIN RECORDING TO TRANSCRIBE, IDENTIFY SPEAKERS, AND SUMMARIZE:"
+                        )
+                    )
+                }
+                val audioBytes = audioFile.readBytes()
+                val audioB64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
+                partsArray.put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject().apply {
+                            put("mimeType", mimeTypeForFile(audioFile))
+                            put("data", audioB64)
+                        }
+                    )
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not attach audio file for diarization, using text only: ${e.message}")
+            }
+        }
+        partsArray.put(JSONObject().put("text", prompt))
+
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", partsArray)
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("temperature", 0.2)
+                    put("responseMimeType", "application/json")
+                }
+            )
+        }
+
+        val cleanModel = model.removePrefix("models/").ifBlank { "gemini-3.8-flash" }
+        val url =
+            "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
+
+        val request = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val apiMsg = parseGeminiError(bodyStr) ?: "HTTP ${response.code}"
+                    Log.e(TAG, "Gemini summarize failed (${response.code}): $apiMsg")
+                    val ex = classifyApiError(response.code, apiMsg, cleanModel)
+                    return@withContext Result.failure(ex)
+                }
+
+                val root = JSONObject(bodyStr)
+                val candidates = root.optJSONArray("candidates")
+                val text = candidates
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?.optJSONObject(0)
+                    ?.optString("text")
+                    ?.trim()
+                    .orEmpty()
+
+                if (text.isBlank()) {
+                    return@withContext Result.failure(IllegalStateException("Gemini returned an empty summary"))
+                }
+
+                val usageMeta = root.optJSONObject("usageMetadata")
+                val inputTokens = usageMeta?.optInt("promptTokenCount", 0) ?: 0
+                val outputTokens = usageMeta?.optInt("candidatesTokenCount", 0) ?: 0
+
+                Result.success(
+                    parseSummaryJson(text).copy(
+                        inputTokens = inputTokens,
+                        outputTokens = outputTokens
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Gemini summarize exception", e)
+            val isNetworkTransient = e is java.io.IOException
+            Result.failure(if (isNetworkTransient) RetryableGeminiException(e.message ?: "Network error") else e)
+        }
+    }
+
+    /**
+     * Generates a consolidated Daily or Weekly executive digest + deduplicated TODO list
+     * across all recordings captured during [periodLabel].
+     */
+    suspend fun generatePeriodDigest(
+        periodType: String,
+        periodLabel: String,
+        transcripts: List<TranscriptEntity>,
+        apiKey: String,
+        model: String
+    ): Result<PeriodDigestResult> = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Gemini API key is not set"))
+        }
+        if (transcripts.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("No recordings found for $periodLabel"))
+        }
+
+        val substantive = transcripts.filter { !it.isLowSubstance }
+        val selected = if (substantive.isNotEmpty()) substantive else transcripts
+        val timeFmt = SimpleDateFormat("EEE MMM d, h:mm a", Locale.US)
+
+        val corpusBuilder = StringBuilder()
+        for (item in selected) {
+            val block = buildString {
+                append("--- [").append(timeFmt.format(Date(item.timestampMs))).append("] ")
+                append(item.title?.takeIf { it.isNotBlank() } ?: "Recording #${item.id}")
+                append(" (").append(item.category).append(") ---\n")
+                if (!item.summary.isNullOrBlank()) {
+                    append("Summary: ").append(item.summary).append("\n")
+                }
+                val actions = item.actionItems()
+                if (actions.isNotEmpty()) {
+                    append("Action Items: ").append(actions.joinToString("; ")).append("\n")
+                }
+                val body = item.transcript.trim()
+                if (body.isNotBlank()) {
+                    append("Transcript: ").append(body.take(1800)).append("\n")
+                }
+                append("\n")
+            }
+            if (corpusBuilder.length + block.length > MAX_DIGEST_INPUT_CHARS) break
+            corpusBuilder.append(block)
+        }
+
+        val periodWord = if (periodType == DigestPeriodType.WEEKLY) "weekly" else "daily"
+        val prompt = """
+            Review the user's recorded conversations and notes for $periodLabel and write a cohesive $periodWord briefing with clear, actionable TODO items.
+            Return ONLY valid JSON with these exact fields:
+            {
+              "title": "Short descriptive $periodWord heading (3-7 words)",
+              "summary": "Cohesive 2-5 sentence overview synthesizing main themes, decisions, and outcomes from $periodLabel",
+              "highlights": ["Key highlight or decision 1", "Key highlight 2"],
+              "todoItems": ["Specific concrete action/TODO item 1", "Action/TODO item 2"]
+            }
+
+            Rules:
+            - Extract ONLY concrete, genuine tasks, follow-ups, commitments, or reminders from the recordings in "todoItems". Return an empty array [] if there are no clear tasks.
+            - Merge duplicate or overlapping TODO items and phrase each one as a crisp imperative task starting with a verb.
+            - Keep highlights specific and non-redundant (up to 6 items).
+
+            Recordings ($periodLabel):
+            $corpusBuilder
+        """.trimIndent()
+
+        val partsArray = JSONArray().put(JSONObject().put("text", prompt))
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", partsArray)
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("temperature", 0.2)
+                    put("responseMimeType", "application/json")
+                }
+            )
+        }
+
+        val cleanModel = model.removePrefix("models/").ifBlank { "gemini-3.8-flash" }
+        val url =
+            "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
+        val request = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val apiMsg = parseGeminiError(bodyStr) ?: "HTTP ${response.code}"
+                    Log.e(TAG, "Gemini period digest failed (${response.code}): $apiMsg")
+                    return@withContext Result.failure(classifyApiError(response.code, apiMsg, cleanModel))
+                }
+
+                val root = JSONObject(bodyStr)
+                val text = root.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?.optJSONObject(0)
+                    ?.optString("text")
+                    ?.trim()
+                    .orEmpty()
+
+                if (text.isBlank()) {
+                    return@withContext Result.failure(IllegalStateException("Gemini returned an empty digest"))
+                }
+
+                val usageMeta = root.optJSONObject("usageMetadata")
+                val inputTokens = usageMeta?.optInt("promptTokenCount", 0) ?: 0
+                val outputTokens = usageMeta?.optInt("candidatesTokenCount", 0) ?: 0
+
+                Result.success(
+                    parsePeriodDigestJson(text, periodLabel).copy(
+                        inputTokens = inputTokens,
+                        outputTokens = outputTokens
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Gemini period digest exception", e)
+            val isNetworkTransient = e is java.io.IOException
+            Result.failure(if (isNetworkTransient) RetryableGeminiException(e.message ?: "Network error") else e)
+        }
+    }
+
+    private fun parsePeriodDigestJson(raw: String, fallbackLabel: String): PeriodDigestResult {
+        val cleaned = raw
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        return try {
+            val obj = JSONObject(cleaned)
+            val title = obj.optString("title").trim().ifBlank { "$fallbackLabel Summary" }
+            val summary = obj.optString("summary").trim().ifBlank { cleaned }
+            val highlights = jsonArrayToList(obj.optJSONArray("highlights")).take(6)
+            val todos = jsonArrayToList(obj.optJSONArray("todoItems")).distinct().take(12)
+            PeriodDigestResult(
+                title = title,
+                summary = summary,
+                highlights = highlights,
+                todoItems = todos
+            )
+        } catch (_: Exception) {
+            PeriodDigestResult(
+                title = "$fallbackLabel Summary",
+                summary = cleaned,
+                highlights = emptyList(),
+                todoItems = emptyList()
+            )
+        }
+    }
+
+    private fun mimeTypeForFile(file: File): String {
+        return when (file.extension.lowercase()) {
+            "wav" -> "audio/wav"
+            "m4a", "mp4", "aac" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "ogg", "opus" -> "audio/ogg"
+            "flac" -> "audio/flac"
+            "3gp" -> "audio/3gpp"
+            else -> "audio/wav"
+        }
+    }
+
+    private fun parseSummaryJson(raw: String): SummaryResult {
+        val cleaned = raw
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+
+        return try {
+            val obj = JSONObject(cleaned)
+            val title = obj.optString("title").ifBlank { "Captured Note" }
+            val summary = obj.optString("summary").ifBlank { cleaned }
+            val keyPoints = jsonArrayToList(obj.optJSONArray("keyPoints"))
+            val actionItems = jsonArrayToList(obj.optJSONArray("actionItems"))
+            val category = obj.optString("category").trim().ifBlank { "Other" }
+            val tags = jsonArrayToList(obj.optJSONArray("tags"))
+                .map { it.lowercase().removePrefix("#").trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(5)
+            val isLowSubstance = obj.optBoolean("isLowSubstance", false)
+            val formattedTranscript = obj.optString("formattedTranscript")
+                .trim()
+                .takeIf { it.isNotBlank() }
+            val speakerSegments = obj.optJSONArray("speakerSegments")?.let { arr ->
+                (0 until arr.length()).mapNotNull { idx ->
+                    arr.optJSONObject(idx)?.let { SpeakerSegment.fromJson(it) }
+                }
+            }.orEmpty()
+
+            SummaryResult(
+                title = title,
+                summary = summary,
+                keyPoints = keyPoints,
+                actionItems = actionItems,
+                category = category,
+                tags = tags,
+                isLowSubstance = isLowSubstance,
+                formattedTranscript = formattedTranscript,
+                speakerSegments = speakerSegments
+            )
+        } catch (_: Exception) {
+            SummaryResult(
+                title = "Captured Note",
+                summary = cleaned,
+                keyPoints = emptyList(),
+                actionItems = emptyList()
+            )
+        }
+    }
+
+    private fun jsonArrayToList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return List(arr.length()) { i -> arr.optString(i).trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun parseGeminiError(body: String): String? {
+        return try {
+            JSONObject(body).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    companion object {
+        private const val TAG = "GeminiSummarizer"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        // Keep inline base64 audio safely under Gemini's 20 MB request ceiling (~7.5 min of 16kHz WAV or ~25 min of M4A)
+        private const val MAX_INLINE_AUDIO_BYTES = 12L * 1024L * 1024L
+        private const val MAX_SINGLE_PROFILE_AUDIO_BYTES = 512L * 1024L
+        private const val MAX_TOTAL_PROFILE_AUDIO_BYTES = 3L * 1024L * 1024L
+        private const val MAX_VOICE_PROFILES = 12
+        private const val MAX_DIGEST_INPUT_CHARS = 36_000
+
+        private val LIMIT_REGEX = Regex("""limit:\s*(\d+)""", RegexOption.IGNORE_CASE)
+        private val RETRY_HOURS_REGEX = Regex("""retry in\s+(\d+)h(?:(\d+)m)?""", RegexOption.IGNORE_CASE)
+
+        internal fun classifyApiError(httpCode: Int, apiMsg: String, model: String): Exception {
+            val lower = apiMsg.lowercase()
+
+            val isHardQuota = lower.contains("per day") ||
+                lower.contains("free_tier") ||
+                lower.contains("free tier") ||
+                lower.contains("exceeded your current quota") ||
+                lower.contains("limit: 0") ||
+                RETRY_HOURS_REGEX.containsMatchIn(apiMsg)
+
+            if (isHardQuota) {
+                val limitVal = LIMIT_REGEX.find(apiMsg)?.groupValues?.getOrNull(1)
+                val retryMatch = RETRY_HOURS_REGEX.find(apiMsg)
+                val resetPart = retryMatch?.let { m ->
+                    val h = m.groupValues[1]
+                    val mins = m.groupValues.getOrNull(2).orEmpty()
+                    if (mins.isNotBlank()) "resets in ~${h}h ${mins}m" else "resets in ~${h}h"
+                }
+                val tierLabel = if (lower.contains("free_tier") || lower.contains("free tier")) {
+                    "Daily free-tier quota reached"
+                } else {
+                    "Daily Gemini quota reached"
+                }
+                val details = listOfNotNull(
+                    limitVal?.let { "$it/day" },
+                    resetPart
+                ).joinToString(", ")
+                val detailSuffix = if (details.isNotEmpty()) " ($details)" else ""
+                return QuotaExceededGeminiException(
+                    "$tierLabel for $model$detailSuffix. Switch models in Settings or link billing in Google AI Studio."
+                )
+            }
+
+            val isTransient = httpCode in listOf(408, 429, 500, 502, 503, 504) ||
+                lower.contains("high demand") ||
+                lower.contains("high volume") ||
+                lower.contains("overloaded") ||
+                lower.contains("try again") ||
+                lower.contains("temporarily unavailable") ||
+                lower.contains("resource exhausted")
+
+            return if (isTransient) {
+                RetryableGeminiException(apiMsg)
+            } else {
+                IllegalStateException(apiMsg)
+            }
+        }
+    }
+}

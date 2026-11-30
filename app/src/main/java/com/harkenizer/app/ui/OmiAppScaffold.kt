@@ -47,7 +47,7 @@ fun OmiAppScaffold(
 
     LaunchedEffect(openRecordingsTrigger) {
         if (openRecordingsTrigger > 0) {
-            selectedTab = 2
+            selectedTab = 1
         }
     }
 
@@ -57,8 +57,8 @@ fun OmiAppScaffold(
 
     val tabs = listOf(
         NavTab("Live", Icons.Rounded.GraphicEq),
-        NavTab("Summary", Icons.Rounded.Checklist),
         NavTab("Recordings", Icons.Rounded.AutoAwesome),
+        NavTab("Summaries", Icons.Rounded.Checklist),
         NavTab("Settings", Icons.Rounded.Settings)
     )
 
@@ -86,15 +86,17 @@ fun OmiAppScaffold(
                     hasRequiredPermissions = hasRequiredPermissions,
                     onRequestPermissions = onRequestPermissions,
                     onNavigateToSettings = { selectedTab = 3 },
-                    onNavigateToTodos = { selectedTab = 1 },
+                    onNavigateToTodos = { selectedTab = 2 },
+                    onOpenRecording = { id -> viewModel.openRecordingById(id) },
                     onOpenUsageDialog = { showUsageDialog = true }
                 )
-                1 -> SummaryScreen(
+                1 -> TimelineScreen(
                     viewModel = viewModel,
                     onOpenUsageDialog = { showUsageDialog = true }
                 )
-                2 -> TimelineScreen(
+                2 -> SummaryScreen(
                     viewModel = viewModel,
+                    onOpenRecording = { id -> viewModel.openRecordingById(id) },
                     onOpenUsageDialog = { showUsageDialog = true }
                 )
                 3 -> SettingsScreen(

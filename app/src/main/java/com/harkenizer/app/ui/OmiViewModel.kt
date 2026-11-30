@@ -161,6 +161,22 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
     private val _openRecordingsTrigger = MutableStateFlow(0)
     val openRecordingsTrigger: StateFlow<Int> = _openRecordingsTrigger.asStateFlow()
 
+    private val _focusedRecordingId = MutableStateFlow<Long?>(null)
+    val focusedRecordingId: StateFlow<Long?> = _focusedRecordingId.asStateFlow()
+
+    fun openRecordingById(transcriptId: Long) {
+        _searchQuery.value = ""
+        _sourceFilter.value = null
+        _starredOnlyFilter.value = false
+        _categoryFilter.value = null
+        _focusedRecordingId.value = transcriptId
+        _openRecordingsTrigger.value += 1
+    }
+
+    fun clearFocusedRecording() {
+        _focusedRecordingId.value = null
+    }
+
     private val _isRefreshingLive = MutableStateFlow(false)
     val isRefreshingLive: StateFlow<Boolean> = _isRefreshingLive.asStateFlow()
 
@@ -1010,18 +1026,28 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
             val existingKeys = app.database.todoDao().getAllNow()
                 .map { DigestPeriodHelper.normalizeTodoKey(it.text) }
                 .toHashSet()
+            val recordingById = recordings.associateBy { it.id }
             var addedCount = 0
             val sourcePrefix = if (periodType == DigestPeriodType.WEEKLY) "Weekly" else "Daily"
-            for (rawTodo in result.todoItems) {
-                val clean = rawTodo.trim()
+            for (entry in result.todoEntries) {
+                val clean = entry.text.trim()
                 if (clean.isBlank()) continue
                 val key = DigestPeriodHelper.normalizeTodoKey(clean)
                 if (existingKeys.add(key)) {
+                    val matchedId = entry.sourceTranscriptId?.takeIf { it in recordingById }
+                        ?: recordings.singleOrNull()?.id
+                    val matchedTitle = matchedId?.let { recId ->
+                        recordingById[recId]?.let { rec ->
+                            rec.title?.takeIf { it.isNotBlank() } ?: "Recording #$recId"
+                        }
+                    }
                     app.database.todoDao().insert(
                         TodoItemEntity(
                             text = clean,
                             sourceType = periodType,
-                            sourceLabel = "$sourcePrefix • ${window.label}"
+                            sourceLabel = "$sourcePrefix • ${window.label}",
+                            sourceTranscriptId = matchedId,
+                            sourceTranscriptTitle = matchedTitle
                         )
                     )
                     addedCount++

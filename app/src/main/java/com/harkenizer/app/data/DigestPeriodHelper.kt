@@ -20,6 +20,7 @@ object DigestPeriodType {
 object TodoSourceType {
     const val DAILY = "DAILY"
     const val WEEKLY = "WEEKLY"
+    const val RECORDING = "RECORDING"
     const val MANUAL = "MANUAL"
 }
 

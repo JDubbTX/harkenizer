@@ -1,4 +1,4 @@
-name: Release APK
+name: Release APK & Google Play
 
 on:
   workflow_dispatch:
@@ -12,19 +12,32 @@ on:
           - patch
           - minor
           - major
+      play_track:
+        description: "Google Play track to upload .aab to (skipped automatically until Play secrets are set)"
+        required: true
+        default: "internal"
+        type: choice
+        options:
+          - internal
+          - alpha
+          - beta
+          - production
+          - none
       prerelease:
         description: "Mark GitHub Release as pre-release"
         required: false
         default: false
         type: boolean
 
-permissions:
-  contents: write
-
 jobs:
-  release:
-    name: Build & Publish SemVer APK
+  build-and-test:
+    name: Test & Build Release Artifacts
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.semver.outputs.version }}
+      tag: ${{ steps.semver.outputs.tag }}
+      version_code: ${{ steps.semver.outputs.version_code }}
+      has_aab: ${{ steps.build.outputs.has_aab }}
 
     steps:
       - name: Checkout repository with tags
@@ -90,7 +103,8 @@ jobs:
       - name: Run unit tests before releasing
         run: ./gradlew testDebugUnitTest --no-daemon
 
-      - name: Build downloadable APK
+      - name: Build signed APK & Play Store AAB
+        id: build
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -105,19 +119,47 @@ jobs:
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > /tmp/release.keystore
             export RELEASE_KEYSTORE_PATH="/tmp/release.keystore"
-            ./gradlew assembleRelease -PversionName="${VERSION}" -PversionCode="${CODE}" --no-daemon
+            ./gradlew assembleRelease bundleRelease -PversionName="${VERSION}" -PversionCode="${CODE}" --no-daemon
             cp "app/build/outputs/apk/release/app-release.apk" "dist/harkenizer-${TAG}.apk"
+            cp "app/build/outputs/bundle/release/app-release.aab" "dist/harkenizer-${TAG}.aab"
             rm -f /tmp/release.keystore
+            echo "has_aab=true" >> "$GITHUB_OUTPUT"
           else
             ./gradlew assembleDebug -PversionName="${VERSION}" -PversionCode="${CODE}" --no-daemon
             cp "app/build/outputs/apk/debug/app-debug.apk" "dist/harkenizer-${TAG}.apk"
+            echo "has_aab=false" >> "$GITHUB_OUTPUT"
           fi
 
           (cd dist && sha256sum "harkenizer-${TAG}.apk" > "harkenizer-${TAG}.apk.sha256")
 
+      - name: Upload staged release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist/
+          retention-days: 3
+
+  publish:
+    name: Approve & Publish Release
+    needs: build-and-test
+    environment: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download staged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist
+
       - name: Create and push semantic version tag
         run: |
-          TAG="${{ steps.semver.outputs.tag }}"
+          TAG="${{ needs.build-and-test.outputs.tag }}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag -a "${TAG}" -m "Release ${TAG}"
@@ -127,14 +169,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ steps.semver.outputs.tag }}"
+          TAG="${{ needs.build-and-test.outputs.tag }}"
           PRERELEASE_FLAG=""
           if [ "${{ inputs.prerelease }}" = "true" ]; then
             PRERELEASE_FLAG="--prerelease"
           fi
+          ASSETS=("dist/harkenizer-${TAG}.apk" "dist/harkenizer-${TAG}.apk.sha256")
+          if [ -f "dist/harkenizer-${TAG}.aab" ]; then
+            ASSETS+=("dist/harkenizer-${TAG}.aab")
+          fi
           gh release create "${TAG}" \
-            "dist/harkenizer-${TAG}.apk" \
-            "dist/harkenizer-${TAG}.apk.sha256" \
+            "${ASSETS[@]}" \
             --title "Harkenizer ${TAG}" \
             --generate-notes \
             ${PRERELEASE_FLAG}
+
+      - name: Publish AAB to Google Play (${{ inputs.play_track }})
+        if: ${{ inputs.play_track != 'none' && needs.build-and-test.outputs.has_aab == 'true' && secrets.PLAY_SERVICE_ACCOUNT_JSON != '' }}
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.harkenizer.app
+          releaseFiles: dist/harkenizer-${{ needs.build-and-test.outputs.tag }}.aab
+          track: ${{ inputs.play_track }}
+          status: completed
+
+      - name: Google Play upload skipped notice
+        if: ${{ inputs.play_track != 'none' && (needs.build-and-test.outputs.has_aab != 'true' || secrets.PLAY_SERVICE_ACCOUNT_JSON == '') }}
+        run: |
+          echo "Google Play upload was skipped because release signing secrets (KEYSTORE_BASE64) or PLAY_SERVICE_ACCOUNT_JSON are not configured yet."
+          echo "See docs/PLAY_STORE_PUBLISHING.md for the step-by-step Google Play setup guide."

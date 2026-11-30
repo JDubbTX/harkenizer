@@ -49,6 +49,8 @@ data class TodoItemEntity(
     val isDone: Boolean = false,
     val sourceType: String = TodoSourceType.MANUAL,
     val sourceLabel: String = "Manual",
+    val sourceTranscriptId: Long? = null,
+    val sourceTranscriptTitle: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
     val completedAtMs: Long? = null
 )

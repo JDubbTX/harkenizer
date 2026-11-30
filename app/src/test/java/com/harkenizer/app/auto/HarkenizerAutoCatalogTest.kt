@@ -1,0 +1,35 @@
+package com.harkenizer.app.auto
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HarkenizerAutoCatalogTest {
+
+    @Test
+    fun buildAndParseRecordingMediaId_roundTripsPositiveIds() {
+        val id = 42L
+        val mediaId = AutoMediaCatalog.buildRecordingMediaId(id)
+        assertEquals("recording:42", mediaId)
+        assertEquals(42L, AutoMediaCatalog.parseRecordingId(mediaId))
+    }
+
+    @Test
+    fun parseRecordingId_rejectsNonRecordingAndInvalidIds() {
+        assertNull(AutoMediaCatalog.parseRecordingId(null))
+        assertNull(AutoMediaCatalog.parseRecordingId(""))
+        assertNull(AutoMediaCatalog.parseRecordingId(AutoMediaCatalog.MEDIA_ID_ROOT))
+        assertNull(AutoMediaCatalog.parseRecordingId(AutoMediaCatalog.MEDIA_ID_TOGGLE_RECORDING))
+        assertNull(AutoMediaCatalog.parseRecordingId(AutoMediaCatalog.MEDIA_ID_TALK_GEMINI))
+        assertNull(AutoMediaCatalog.parseRecordingId("recording:abc"))
+        assertNull(AutoMediaCatalog.parseRecordingId("recording:0"))
+        assertNull(AutoMediaCatalog.parseRecordingId("recording:-3"))
+    }
+
+    @Test
+    fun vehicleRecordingConstants_areConfigured() {
+        assertTrue(AutoMediaCatalog.MEDIA_ID_TOGGLE_RECORDING.isNotBlank())
+        assertTrue(AutoMediaCatalog.ACTION_TOGGLE_VEHICLE_RECORDING.endsWith("ACTION_TOGGLE_VEHICLE_RECORDING"))
+    }
+}

@@ -29,8 +29,12 @@ android {
         applicationId = "com.harkenizer.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        val releaseVersionName = (project.findProperty("versionName") as String?)
+            ?.takeIf { it.isNotBlank() } ?: "1.0.0"
+        val releaseVersionCode = (project.findProperty("versionCode") as String?)
+            ?.toIntOrNull() ?: 1
+        versionCode = releaseVersionCode
+        versionName = releaseVersionName
 
         buildConfigField("String", "DEFAULT_M365_CLIENT_ID", "\"${localPropString("harkenizer.m365.clientId")}\"")
         buildConfigField("String", "DEFAULT_GOOGLE_CLIENT_ID", "\"${localPropString("harkenizer.google.clientId")}\"")
@@ -42,9 +46,28 @@ android {
         }
     }
 
+    val keystoreFile = System.getenv("RELEASE_KEYSTORE_PATH")
+        ?.takeIf { it.isNotBlank() }
+        ?.let(::file)
+        ?.takeIf { it.exists() }
+
+    signingConfigs {
+        if (keystoreFile != null) {
+            create("release") {
+                storeFile = keystoreFile
+                storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (keystoreFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

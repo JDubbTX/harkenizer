@@ -84,6 +84,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harkenizer.app.audio.PlaybackState
@@ -305,8 +306,22 @@ fun TimelineScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { viewModel.updateSearchQuery(it) },
-                placeholder = { Text("Search recordings, categories, #tags...") },
+                placeholder = {
+                    Text(
+                        text = "Search recordings, #tags...",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { viewModel.updateSearchQuery("") }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                        }
+                    }
+                } else null,
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -419,7 +434,7 @@ fun TimelineScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "As your Omi pendant captures speechâ€”or when you tap Import (or Share â†’ Audio â†’ Harkenizer from the Pixel Recorder app)â€”your recordings, transcripts, and Gemini summaries will appear here.",
+                    text = "As your Omi pendant captures speech\u2014or when you tap Import (or Share \u2192 Audio \u2192 Harkenizer from the Pixel Recorder app)\u2014your recordings, transcripts, and Gemini summaries will appear here.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -653,7 +668,7 @@ private fun TranscriptSummaryCard(
                         }
                     }
                     Text(
-                        text = if (item.durationSeconds > 0) "$timeStr â€¢ ${item.durationSeconds}s" else timeStr,
+                        text = if (item.durationSeconds > 0) "$timeStr \u2022 ${item.durationSeconds}s" else timeStr,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -773,7 +788,7 @@ private fun TranscriptSummaryCard(
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "Low substance â€¢ auto-deletes in ${daysLeft}d (tap â˜… to keep)",
+                            text = "Low substance \u2022 auto-deletes in ${daysLeft}d (tap \u2605 to keep)",
                             style = MaterialTheme.typography.labelSmall,
                             color = AmberAccent,
                             fontWeight = FontWeight.Medium
@@ -917,7 +932,7 @@ private fun TranscriptSummaryCard(
                     )
                     keyPoints.forEach { pt ->
                         Text(
-                            text = "â€¢ $pt",
+                            text = "\u2022 $pt",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )

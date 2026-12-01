@@ -1,6 +1,7 @@
 package com.harkenizer.app.auto
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -31,5 +32,10 @@ class HarkenizerAutoCatalogTest {
     fun vehicleRecordingConstants_areConfigured() {
         assertTrue(AutoMediaCatalog.MEDIA_ID_TOGGLE_RECORDING.isNotBlank())
         assertTrue(AutoMediaCatalog.ACTION_TOGGLE_VEHICLE_RECORDING.endsWith("ACTION_TOGGLE_VEHICLE_RECORDING"))
+        assertTrue(AutoMediaCatalog.ACTION_TOGGLE_GEMINI_LIVE.endsWith("ACTION_TOGGLE_GEMINI_LIVE"))
+        assertNotEquals(
+            AutoMediaCatalog.ACTION_TOGGLE_VEHICLE_RECORDING,
+            AutoMediaCatalog.ACTION_TOGGLE_GEMINI_LIVE
+        )
     }
 }

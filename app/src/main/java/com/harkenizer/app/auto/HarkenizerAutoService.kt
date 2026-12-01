@@ -35,6 +35,7 @@ object AutoMediaCatalog {
     const val MEDIA_ID_RECENT_RECORDINGS = "__RECENT_RECORDINGS__"
     const val MEDIA_ID_RECORDING_PREFIX = "recording:"
     const val ACTION_TOGGLE_VEHICLE_RECORDING = "com.harkenizer.app.auto.ACTION_TOGGLE_VEHICLE_RECORDING"
+    const val ACTION_TOGGLE_GEMINI_LIVE = "com.harkenizer.app.auto.ACTION_TOGGLE_GEMINI_LIVE"
 
     fun buildRecordingMediaId(id: Long): String = "$MEDIA_ID_RECORDING_PREFIX$id"
 
@@ -48,9 +49,9 @@ object AutoMediaCatalog {
 /**
  * Android Auto MediaBrowserServiceCompat client for Harkenizer.
  *
- * Exposes a prominent Start / Stop Recording (Vehicle Mic) action both on the Android Auto
- * Now Playing bar and at the top of the car display menu, plus steering-wheel Play/Pause to
- * start/stop a 2-way Gemini Live voice conversation and Next to toggle vehicle recording.
+ * Exposes dedicated Android Auto custom actions for 2-way Gemini Live (Sparkle icon) and
+ * Start / Stop Recording (Mic icon), paired with vibrant state-aware 512x512 artwork so
+ * Android Auto renders a color-matched dashboard interface without confusing track-skip buttons.
  */
 class HarkenizerAutoService : MediaBrowserServiceCompat() {
 
@@ -63,11 +64,17 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
     ) {
         val isRecording: Boolean
             get() = isUsingPhoneMic || bleState == BleConnectionState.STREAMING
+
+        val isGeminiLiveActive: Boolean
+            get() = liveState == LiveSessionState.CONNECTING ||
+                liveState == LiveSessionState.LISTENING ||
+                liveState == LiveSessionState.SPEAKING
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var mediaSession: MediaSessionCompat
     private var lastReportedRecording: Boolean? = null
+    private var lastReportedLiveActive: Boolean? = null
     private val app: HarkenizerApp
         get() = applicationContext as HarkenizerApp
 
@@ -105,10 +112,13 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
                     isUsingPhoneMic = usingPhoneMic
                 )
             }.collect { state ->
-                if (lastReportedRecording != null && lastReportedRecording != state.isRecording) {
+                if ((lastReportedRecording != null && lastReportedRecording != state.isRecording) ||
+                    (lastReportedLiveActive != null && lastReportedLiveActive != state.isGeminiLiveActive)
+                ) {
                     notifyChildrenChanged(AutoMediaCatalog.MEDIA_ID_ROOT)
                 }
                 lastReportedRecording = state.isRecording
+                lastReportedLiveActive = state.isGeminiLiveActive
                 publishSessionState(state)
             }
         }
@@ -147,30 +157,47 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
             AutoMediaCatalog.MEDIA_ID_ROOT -> {
                 val recordingNow = app.bleManager.isUsingPhoneMic.value ||
                     app.bleManager.connectionState.value == BleConnectionState.STREAMING
+                val liveState = app.liveSession.state.value
+                val liveNow = liveState == LiveSessionState.CONNECTING ||
+                    liveState == LiveSessionState.LISTENING ||
+                    liveState == LiveSessionState.SPEAKING
+
                 val recordIconUri = Uri.parse(
                     "android.resource://$packageName/${if (recordingNow) R.drawable.ic_auto_mic_stop else R.drawable.ic_auto_mic_record}"
+                )
+                val geminiIconUri = Uri.parse(
+                    "android.resource://$packageName/${if (liveNow) R.drawable.ic_auto_gemini_stop else R.drawable.ic_auto_gemini_live}"
+                )
+                val listIconUri = Uri.parse(
+                    "android.resource://$packageName/${R.drawable.ic_auto_recordings_list}"
                 )
 
                 val items = mutableListOf(
                     buildPlayableItem(
+                        mediaId = AutoMediaCatalog.MEDIA_ID_TALK_GEMINI,
+                        title = if (liveNow) "End Gemini Live" else "Talk to Gemini Live",
+                        subtitle = if (liveNow) {
+                            "2-way voice active • Tap to end"
+                        } else {
+                            "Hands-free 2-way voice assistant"
+                        },
+                        iconUri = geminiIconUri
+                    ),
+                    buildPlayableItem(
                         mediaId = AutoMediaCatalog.MEDIA_ID_TOGGLE_RECORDING,
                         title = if (recordingNow) "Stop Recording" else "Start Recording (Vehicle Mic)",
                         subtitle = if (recordingNow) {
-                            "Recording active • Tap or press Next to stop"
+                            "Recording active • Tap to stop"
                         } else {
                             "Listen & transcribe using vehicle / Bluetooth mic"
                         },
                         iconUri = recordIconUri
                     ),
-                    buildPlayableItem(
-                        mediaId = AutoMediaCatalog.MEDIA_ID_TALK_GEMINI,
-                        title = "Talk to Gemini Live",
-                        subtitle = "Press steering wheel Play/Pause anytime to start or stop"
-                    ),
                     buildBrowsableItem(
                         mediaId = AutoMediaCatalog.MEDIA_ID_RECENT_RECORDINGS,
                         title = "Recent Recordings",
-                        subtitle = "Play saved voice notes"
+                        subtitle = "Play saved voice notes",
+                        iconUri = listIconUri
                     )
                 )
                 result.sendResult(items)
@@ -232,12 +259,35 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
         }
     }
 
+    private fun playLatestRecordingOrToggleMic() {
+        scope.launch {
+            val latest = withContext(Dispatchers.IO) {
+                app.database.transcriptDao().getRecent(limit = 15)
+                    .firstOrNull { entity ->
+                        val path = entity.audioFilePath
+                        !path.isNullOrBlank() && File(path).exists()
+                    }
+            }
+            val path = latest?.audioFilePath
+            if (latest != null && !path.isNullOrBlank()) {
+                app.audioPlayer.togglePlayPause(latest.id, path)
+            } else {
+                toggleVehicleRecording()
+            }
+        }
+    }
+
     private val sessionCallback = object : MediaSessionCompat.Callback() {
         override fun onPlay() {
-            if (app.audioPlayer.playbackState.value.isPlaying) {
-                app.audioPlayer.stop()
-            } else {
-                startOrToggleGeminiLive()
+            val liveState = app.liveSession.state.value
+            when {
+                app.audioPlayer.playbackState.value.isPlaying -> app.audioPlayer.stop()
+                liveState == LiveSessionState.CONNECTING ||
+                    liveState == LiveSessionState.LISTENING ||
+                    liveState == LiveSessionState.SPEAKING -> {
+                    OmiForegroundService.toggleGeminiLive(this@HarkenizerAutoService)
+                }
+                else -> playLatestRecordingOrToggleMic()
             }
         }
 
@@ -266,13 +316,10 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
             }
         }
 
-        override fun onSkipToNext() {
-            toggleVehicleRecording()
-        }
-
         override fun onCustomAction(action: String?, extras: Bundle?) {
-            if (action == AutoMediaCatalog.ACTION_TOGGLE_VEHICLE_RECORDING) {
-                toggleVehicleRecording()
+            when (action) {
+                AutoMediaCatalog.ACTION_TOGGLE_GEMINI_LIVE -> startOrToggleGeminiLive()
+                AutoMediaCatalog.ACTION_TOGGLE_VEHICLE_RECORDING -> toggleVehicleRecording()
             }
         }
 
@@ -301,48 +348,67 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
     private fun publishSessionState(state: AutoUiState) {
         val liveState = state.liveState
         val isRecording = state.isRecording
+        val liveActive = state.isGeminiLiveActive
 
         val playbackStateCode = when {
             liveState == LiveSessionState.CONNECTING -> PlaybackStateCompat.STATE_CONNECTING
-            liveState == LiveSessionState.LISTENING || liveState == LiveSessionState.SPEAKING ->
-                PlaybackStateCompat.STATE_PLAYING
+            liveActive -> PlaybackStateCompat.STATE_PLAYING
             liveState == LiveSessionState.ERROR -> PlaybackStateCompat.STATE_ERROR
             state.isPlayingAudio -> PlaybackStateCompat.STATE_PLAYING
             isRecording -> PlaybackStateCompat.STATE_PLAYING
             else -> PlaybackStateCompat.STATE_PAUSED
         }
 
-        val (title, subtitle) = when {
-            liveState == LiveSessionState.CONNECTING ->
-                "Gemini Live" to "Connecting..."
-            liveState == LiveSessionState.LISTENING ->
-                "Gemini Live • Listening" to "Speak now • Press wheel Play/Pause to end"
-            liveState == LiveSessionState.SPEAKING ->
-                "Gemini Live • Speaking" to "Press wheel Play/Pause to stop"
-            liveState == LiveSessionState.ERROR ->
-                "Gemini Live Error" to (app.liveSession.errorMessage.value ?: "Tap Play to retry")
-            state.isPlayingAudio ->
-                "Playing Recording" to "Harkenizer audio playback"
-            isRecording && state.listeningPaused ->
-                "Recording Paused" to "Tap Mic button to stop • Play for Gemini Live"
-            isRecording -> {
-                val src = app.bleManager.connectedDeviceName.value ?: "Vehicle Mic"
-                "Recording ($src)" to "Tap Stop button to finish • Play for Gemini Live"
-            }
-            else ->
-                "Harkenizer" to "Tap Mic to record • Press Play for Gemini Live"
+        val visualState = when {
+            liveState == LiveSessionState.ERROR -> AutoArtworkRenderer.AutoVisualState.ERROR
+            liveState == LiveSessionState.SPEAKING -> AutoArtworkRenderer.AutoVisualState.LIVE_SPEAKING
+            liveState == LiveSessionState.CONNECTING || liveState == LiveSessionState.LISTENING ->
+                AutoArtworkRenderer.AutoVisualState.LIVE_LISTENING
+            state.isPlayingAudio -> AutoArtworkRenderer.AutoVisualState.PLAYBACK
+            isRecording -> AutoArtworkRenderer.AutoVisualState.RECORDING
+            else -> AutoArtworkRenderer.AutoVisualState.IDLE
         }
 
+        val (title, subtitle) = when {
+            liveState == LiveSessionState.CONNECTING ->
+                "Gemini Live" to "Connecting voice assistant..."
+            liveState == LiveSessionState.LISTENING ->
+                "Gemini Live \u2022 Listening" to "Speak now \u2022 Tap Stop to end conversation"
+            liveState == LiveSessionState.SPEAKING ->
+                "Gemini Live \u2022 Speaking" to "Tap Stop to end conversation"
+            liveState == LiveSessionState.ERROR ->
+                "Gemini Live Error" to (app.liveSession.errorMessage.value ?: "Tap Sparkle to retry")
+            state.isPlayingAudio ->
+                "Playing Recording" to "Harkenizer voice note playback"
+            isRecording && state.listeningPaused ->
+                "Recording Paused" to "Tap Mic button to stop \u2022 Tap Sparkle for Gemini"
+            isRecording -> {
+                val src = app.bleManager.connectedDeviceName.value ?: "Vehicle Mic"
+                "Recording ($src)" to "Tap Stop Mic when finished \u2022 Tap Sparkle for Gemini"
+            }
+            else ->
+                "Harkenizer" to "Tap Sparkle for Gemini Live \u2022 Tap Mic to Record"
+        }
+
+        val artwork = AutoArtworkRenderer.render(visualState)
         mediaSession.setMetadata(
             MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
                 .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitle)
+                .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork)
+                .putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, artwork)
                 .build()
         )
 
+        val geminiAction = PlaybackStateCompat.CustomAction.Builder(
+            AutoMediaCatalog.ACTION_TOGGLE_GEMINI_LIVE,
+            if (liveActive) "End Gemini" else "Gemini Live",
+            if (liveActive) R.drawable.ic_auto_gemini_stop else R.drawable.ic_auto_gemini_live
+        ).build()
+
         val recordAction = PlaybackStateCompat.CustomAction.Builder(
             AutoMediaCatalog.ACTION_TOGGLE_VEHICLE_RECORDING,
-            if (isRecording) "Stop Recording" else "Start Recording",
+            if (isRecording) "Stop Recording" else "Record",
             if (isRecording) R.drawable.ic_auto_mic_stop else R.drawable.ic_auto_mic_record
         ).build()
 
@@ -350,13 +416,13 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
             PlaybackStateCompat.ACTION_PAUSE or
             PlaybackStateCompat.ACTION_PLAY_PAUSE or
             PlaybackStateCompat.ACTION_STOP or
-            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
             PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID or
             PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH
 
         mediaSession.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(actions)
+                .addCustomAction(geminiAction)
                 .addCustomAction(recordAction)
                 .setState(playbackStateCode, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f)
                 .apply {
@@ -389,12 +455,14 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
     private fun buildBrowsableItem(
         mediaId: String,
         title: String,
-        subtitle: String
+        subtitle: String,
+        iconUri: Uri? = null
     ): MediaBrowserCompat.MediaItem {
         val desc = MediaDescriptionCompat.Builder()
             .setMediaId(mediaId)
             .setTitle(title)
             .setSubtitle(subtitle)
+            .apply { if (iconUri != null) setIconUri(iconUri) }
             .build()
         return MediaBrowserCompat.MediaItem(desc, MediaBrowserCompat.MediaItem.FLAG_BROWSABLE)
     }

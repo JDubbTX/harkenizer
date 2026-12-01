@@ -60,12 +60,12 @@ fun resolveAutoBuildNumber(): Int {
 
 android {
     namespace = "com.harkenizer.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.harkenizer.app"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         val releaseVersionName = (project.findProperty("versionName") as String?)
             ?.takeIf { it.isNotBlank() } ?: resolveBaseVersionName()
         val releaseVersionCode = (project.findProperty("versionCode") as String?)

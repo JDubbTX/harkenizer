@@ -21,6 +21,43 @@ fun localPropString(key: String): String {
         .replace("\"", "\\\"")
 }
 
+fun resolveBaseVersionName(): String {
+    return try {
+        val process = ProcessBuilder("git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*")
+            .directory(rootProject.projectDir)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().readText().trim()
+        if (process.waitFor() == 0 && output.startsWith("v") && output.length > 1) {
+            output.removePrefix("v")
+        } else {
+            "1.0.0"
+        }
+    } catch (_: Exception) {
+        "1.0.0"
+    }
+}
+
+fun resolveAutoBuildNumber(): Int {
+    val counterFile = rootProject.file(".gradle/build-number.txt")
+    val current = counterFile.takeIf { it.exists() }
+        ?.let { runCatching { it.readText().trim().toInt() }.getOrNull() }
+        ?.coerceAtLeast(1)
+        ?: 1
+    val isPackagingBuild = gradle.startParameter.taskNames.any { task ->
+        val lower = task.lowercase()
+        lower.contains("assemble") || lower.contains("bundle") || lower.contains("install")
+    }
+    return if (isPackagingBuild) {
+        val next = current + 1
+        counterFile.parentFile?.mkdirs()
+        counterFile.writeText(next.toString())
+        next
+    } else {
+        current
+    }
+}
+
 android {
     namespace = "com.harkenizer.app"
     compileSdk = 35
@@ -30,9 +67,9 @@ android {
         minSdk = 26
         targetSdk = 35
         val releaseVersionName = (project.findProperty("versionName") as String?)
-            ?.takeIf { it.isNotBlank() } ?: "1.0.0"
+            ?.takeIf { it.isNotBlank() } ?: resolveBaseVersionName()
         val releaseVersionCode = (project.findProperty("versionCode") as String?)
-            ?.toIntOrNull() ?: 1
+            ?.toIntOrNull() ?: resolveAutoBuildNumber()
         versionCode = releaseVersionCode
         versionName = releaseVersionName
 

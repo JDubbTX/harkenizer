@@ -77,4 +77,27 @@ class DigestPeriodHelperTest {
         // Distinct task should not be blocked
         assertFalse(DigestPeriodHelper.isDuplicateTodo("Buy milk and eggs", existing))
     }
+
+    @Test
+    fun dayWindowForOffset_stepsBackwardAndFormatsRelativeHeadings() {
+        val cal = Calendar.getInstance().apply {
+            set(2026, Calendar.NOVEMBER, 30, 14, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val nowMs = cal.timeInMillis
+
+        val today = DigestPeriodHelper.dayWindowForOffset(0, nowMs)
+        val yesterday = DigestPeriodHelper.dayWindowForOffset(-1, nowMs)
+        val twoDaysAgo = DigestPeriodHelper.dayWindowForOffset(-2, nowMs)
+
+        assertEquals("2026-11-30", today.key)
+        assertEquals("2026-11-29", yesterday.key)
+        assertEquals("2026-11-28", twoDaysAgo.key)
+        assertEquals(twoDaysAgo.endMs, yesterday.startMs)
+        assertEquals(yesterday.endMs, today.startMs)
+
+        assertEquals("Today (${today.label})", DigestPeriodHelper.relativeDayHeading(0, today))
+        assertEquals("Yesterday (${yesterday.label})", DigestPeriodHelper.relativeDayHeading(-1, yesterday))
+        assertEquals(twoDaysAgo.label, DigestPeriodHelper.relativeDayHeading(-2, twoDaysAgo))
+    }
 }

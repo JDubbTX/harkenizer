@@ -47,14 +47,26 @@ object DigestPeriodHelper {
     }
 
     fun yesterdayWindow(nowMs: Long = System.currentTimeMillis()): TimeWindow {
-        val end = startOfDay(nowMs)
-        val start = (end.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+        return dayWindowForOffset(-1, nowMs)
+    }
+
+    fun dayWindowForOffset(dayOffset: Int, nowMs: Long = System.currentTimeMillis()): TimeWindow {
+        val start = startOfDay(nowMs).apply { add(Calendar.DAY_OF_YEAR, dayOffset) }
+        val end = (start.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
         return TimeWindow(
             key = keyFormatter.format(Date(start.timeInMillis)),
             label = dayLabelFormatter.format(Date(start.timeInMillis)),
             startMs = start.timeInMillis,
             endMs = end.timeInMillis
         )
+    }
+
+    fun relativeDayHeading(dayOffset: Int, window: TimeWindow): String {
+        return when (dayOffset) {
+            0 -> "Today (${window.label})"
+            -1 -> "Yesterday (${window.label})"
+            else -> window.label
+        }
     }
 
     fun currentWeekWindow(nowMs: Long = System.currentTimeMillis()): TimeWindow {

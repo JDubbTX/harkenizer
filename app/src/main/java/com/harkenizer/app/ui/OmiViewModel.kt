@@ -1023,17 +1023,16 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
 
-            val existingKeys = app.database.todoDao().getAllNow()
-                .map { DigestPeriodHelper.normalizeTodoKey(it.text) }
-                .toHashSet()
+            val existingTexts = app.database.todoDao().getAllNow()
+                .map { it.text }
+                .toMutableList()
             val recordingById = recordings.associateBy { it.id }
             var addedCount = 0
             val sourcePrefix = if (periodType == DigestPeriodType.WEEKLY) "Weekly" else "Daily"
             for (entry in result.todoEntries) {
                 val clean = entry.text.trim()
                 if (clean.isBlank()) continue
-                val key = DigestPeriodHelper.normalizeTodoKey(clean)
-                if (existingKeys.add(key)) {
+                if (!DigestPeriodHelper.isDuplicateTodo(clean, existingTexts)) {
                     val matchedId = entry.sourceTranscriptId?.takeIf { it in recordingById }
                         ?: recordings.singleOrNull()?.id
                     val matchedTitle = matchedId?.let { recId ->
@@ -1050,6 +1049,7 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
                             sourceTranscriptTitle = matchedTitle
                         )
                     )
+                    existingTexts += clean
                     addedCount++
                 }
             }

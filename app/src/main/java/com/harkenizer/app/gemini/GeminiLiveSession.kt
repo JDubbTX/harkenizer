@@ -37,7 +37,6 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.max
 import kotlin.math.sqrt
 
 enum class LiveSessionState {
@@ -92,7 +91,11 @@ class GeminiLiveSession(private val context: Context) {
     @Volatile
     private var usePhoneMic = false
     @Volatile
-    private var echoGateActive = false
+    private var echoGate = LiveEchoGate.forRoute(
+        usePendantMic = false,
+        hasWiredHeadphones = false,
+        hasBluetoothAudio = false
+    )
 
     private val audioTrackLock = Any()
     private var audioTrack: AudioTrack? = null
@@ -116,12 +119,6 @@ class GeminiLiveSession(private val context: Context) {
     private var toolsJson: JSONArray? = null
     private var toolExecutor: (suspend (String, JSONObject) -> JSONObject)? = null
 
-    // Adaptive echo-gate state (protects pendant mic when playing through phone loudspeaker without earbuds)
-    @Volatile
-    private var estimatedPlaybackEndMs: Long = 0L
-    @Volatile
-    private var recentOutputRms: Float = 0f
-    private var loudBargeInStreak: Int = 0
     private val silenceChunk = ByteArray(INPUT_CHUNK_BYTES)
 
     fun isActive(): Boolean {
@@ -157,15 +154,20 @@ class GeminiLiveSession(private val context: Context) {
         inputBytesCounter.set(0L)
         outputBytesCounter.set(0L)
         loggedFirstChunk = false
-        estimatedPlaybackEndMs = 0L
-        recentOutputRms = 0f
-        loudBargeInStreak = 0
         setupComplete = false
         usePhoneMic = !usePendantMic
-        val headphonesOn = areHeadphonesConnected()
-        // Only enable speaker-echo gating when using the pendant mic on the phone's loudspeaker
-        echoGateActive = usePendantMic && !headphonesOn
-        Log.i(TAG, "Starting Gemini Live (usePendantMic=$usePendantMic, headphones=$headphonesOn, echoGate=$echoGateActive)")
+        val wiredHeadphones = hasWiredHeadphonesConnected()
+        val bluetoothAudio = hasBluetoothAudioConnected()
+        echoGate = LiveEchoGate.forRoute(
+            usePendantMic = usePendantMic,
+            hasWiredHeadphones = wiredHeadphones,
+            hasBluetoothAudio = bluetoothAudio
+        )
+        echoGate.resetPlayback()
+        Log.i(
+            TAG,
+            "Starting Gemini Live (usePendantMic=$usePendantMic, wired=$wiredHeadphones, bluetooth=$bluetoothAudio, echoGate=${echoGate.enabled}, tail=${echoGate.echoTailMs}ms)"
+        )
 
         _state.value = LiveSessionState.CONNECTING
 
@@ -185,7 +187,7 @@ class GeminiLiveSession(private val context: Context) {
                     model = cleanModel,
                     voiceName = voiceName,
                     systemInstruction = systemInstruction,
-                    echoGuarded = echoGateActive
+                    echoGuarded = echoGate.enabled
                 )
                 ws.send(setupJson)
             }
@@ -252,36 +254,21 @@ class GeminiLiveSession(private val context: Context) {
     }
 
     /**
-     * When using the Omi pendant mic next to the phone's loudspeaker (no earbuds),
-     * suppresses Gemini's own echoed loudspeaker voice so Gemini doesn't barge-in on itself.
-     * If a human speaks loudly/clearly near the pendant (above the echo floor for ~200ms),
-     * lets the voice through immediately to trigger barge-in interruption!
+     * Suppresses Gemini's own echoed speaker audio on Bluetooth/car HFP or loudspeaker paths
+     * so Gemini doesn't barge-in on itself, while letting sustained loud human speech break through.
      */
     private fun applySpeakerEchoGateIfNeeded(chunk: ByteArray): ByteArray {
-        if (!echoGateActive) return chunk
-        val now = System.currentTimeMillis()
-        val speakerActive = now < estimatedPlaybackEndMs + ECHO_TAIL_MS
-        if (!speakerActive) {
-            loudBargeInStreak = 0
-            return chunk
-        }
-
+        val gate = echoGate
+        if (!gate.enabled) return chunk
         val inputRms = computePcm16BytesRms(chunk)
-        // Human speaking close to the pendant is significantly stronger than phone speaker spill
-        val bargeInThreshold = max(0.24f, recentOutputRms * 1.45f)
-        return if (inputRms >= bargeInThreshold) {
-            loudBargeInStreak++
-            if (loudBargeInStreak >= 2) {
-                // Deliberate human barge-in detected -> flush local speaker immediately & forward speech
-                Log.i(TAG, "Local human barge-in detected (rms=%.2f >= %.2f)".format(inputRms, bargeInThreshold))
+        return when (gate.evaluateInput(inputRms, System.currentTimeMillis())) {
+            LiveEchoGate.GateDecision.PASS -> chunk
+            LiveEchoGate.GateDecision.BARGE_IN -> {
+                Log.i(TAG, "Local human barge-in detected (rms=%.2f)".format(inputRms))
                 flushAudioPlayback()
                 chunk
-            } else {
-                silenceChunk
             }
-        } else {
-            loudBargeInStreak = 0
-            silenceChunk
+            LiveEchoGate.GateDecision.SUPPRESS -> silenceChunk
         }
     }
 
@@ -474,9 +461,11 @@ class GeminiLiveSession(private val context: Context) {
                             outputBytesCounter.addAndGet(pcmBytes.size.toLong())
                             // Track exact estimated speaker playback window (24kHz * 2 bytes = 48 bytes/ms)
                             val chunkMs = (pcmBytes.size / 48L).coerceAtLeast(10L)
-                            val now = System.currentTimeMillis()
-                            estimatedPlaybackEndMs = max(estimatedPlaybackEndMs, now) + chunkMs
-                            recentOutputRms = computePcm16BytesRms(pcmBytes)
+                            echoGate.recordPlaybackChunk(
+                                durationMs = chunkMs,
+                                rms = computePcm16BytesRms(pcmBytes),
+                                nowMs = System.currentTimeMillis()
+                            )
                             _state.value = LiveSessionState.SPEAKING
                             playbackChannel?.trySend(pcmBytes)
                         }
@@ -550,15 +539,24 @@ class GeminiLiveSession(private val context: Context) {
         _turns.value = current
     }
 
-    private fun areHeadphonesConnected(): Boolean {
+    private fun hasWiredHeadphonesConnected(): Boolean {
+        return try {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun hasBluetoothAudioConnected(): Boolean {
         return try {
             audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
                 dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
                     dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET
             }
         } catch (_: Exception) {
             false
@@ -618,6 +616,8 @@ class GeminiLiveSession(private val context: Context) {
                     try {
                         if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
                             t.write(chunk, 0, chunk.size)
+                            val chunkMs = (chunk.size / 48L).coerceAtLeast(10L)
+                            echoGate.extendPlaybackTail(System.currentTimeMillis() + chunkMs)
                         }
                     } catch (e: Exception) {
                         Log.w(TAG, "AudioTrack write error: ${e.message}")
@@ -628,8 +628,7 @@ class GeminiLiveSession(private val context: Context) {
     }
 
     private fun flushAudioPlayback() {
-        estimatedPlaybackEndMs = 0L
-        recentOutputRms = 0f
+        echoGate.resetPlayback()
         while (playbackChannel?.tryReceive()?.isSuccess == true) {
             // Drain queued audio
         }
@@ -680,7 +679,9 @@ class GeminiLiveSession(private val context: Context) {
                 while (isActive && setupComplete) {
                     val read = recorder.read(buf, 0, buf.size)
                     if (read > 0) {
-                        sendAudioChunk(if (read == buf.size) buf else buf.copyOf(read))
+                        val rawChunk = if (read == buf.size) buf else buf.copyOf(read)
+                        val gatedChunk = applySpeakerEchoGateIfNeeded(rawChunk)
+                        sendAudioChunk(gatedChunk)
                     }
                 }
             }
@@ -732,9 +733,7 @@ class GeminiLiveSession(private val context: Context) {
             }
             previousAudioMode = null
         }
-        estimatedPlaybackEndMs = 0L
-        recentOutputRms = 0f
-        loudBargeInStreak = 0
+        echoGate.resetPlayback()
         synchronized(pcmLock) {
             pcmInputAccumulator.reset()
         }
@@ -769,6 +768,5 @@ class GeminiLiveSession(private val context: Context) {
         private const val TAG = "GeminiLiveSession"
         private const val OUTPUT_SAMPLE_RATE = 24000
         private const val INPUT_CHUNK_BYTES = 3200 // 100ms @ 16kHz 16-bit mono
-        private const val ECHO_TAIL_MS = 450L
     }
 }

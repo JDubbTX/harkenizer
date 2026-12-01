@@ -529,17 +529,19 @@ class OmiForegroundService : Service() {
                         status = SummaryStatus.DONE,
                         errorMessage = null
                     )
-                    if (!summary.isLowSubstance && summary.actionItems.isNotEmpty()) {
+                    if (latest.source != TranscriptSource.GEMINI_LIVE &&
+                        !summary.isLowSubstance &&
+                        summary.actionItems.isNotEmpty()
+                    ) {
                         val recordingLabel = summary.title.ifBlank { "Recording #$id" }
                         val todoDao = app.database.todoDao()
-                        val existingKeys = todoDao.getAllNow()
-                            .map { DigestPeriodHelper.normalizeTodoKey(it.text) }
-                            .toHashSet()
+                        val existingTexts = todoDao.getAllNow()
+                            .map { it.text }
+                            .toMutableList()
                         for (rawAction in summary.actionItems) {
                             val clean = rawAction.trim()
                             if (clean.isBlank()) continue
-                            val key = DigestPeriodHelper.normalizeTodoKey(clean)
-                            if (existingKeys.add(key)) {
+                            if (!DigestPeriodHelper.isDuplicateTodo(clean, existingTexts)) {
                                 todoDao.insert(
                                     TodoItemEntity(
                                         text = clean,
@@ -549,6 +551,7 @@ class OmiForegroundService : Service() {
                                         sourceTranscriptTitle = recordingLabel
                                     )
                                 )
+                                existingTexts += clean
                             }
                         }
                     }

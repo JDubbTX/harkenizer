@@ -1,6 +1,8 @@
 package com.harkenizer.app.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Calendar
 
@@ -57,5 +59,22 @@ class DigestPeriodHelperTest {
             "send proposal to sarah",
             DigestPeriodHelper.normalizeTodoKey("  Send   proposal  to   Sarah \n")
         )
+    }
+
+    @Test
+    fun isDuplicateTodo_catchesPunctuationParaphrasesAndAllowsDistinct() {
+        val existing = listOf(
+            "Email Alex about Q2 launch checklist",
+            "Schedule dentist appointment"
+        )
+
+        // Punctuation and case variants
+        assertTrue(DigestPeriodHelper.isDuplicateTodo("email alex about q2 launch checklist.", existing))
+
+        // Paraphrased / subset phrasing from a 2-way Q&A recap
+        assertTrue(DigestPeriodHelper.isDuplicateTodo("Send email to Alex about the Q2 launch checklist", existing))
+
+        // Distinct task should not be blocked
+        assertFalse(DigestPeriodHelper.isDuplicateTodo("Buy milk and eggs", existing))
     }
 }

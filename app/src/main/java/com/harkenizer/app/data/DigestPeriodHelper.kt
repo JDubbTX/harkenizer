@@ -85,6 +85,56 @@ object DigestPeriodHelper {
             .lowercase(Locale.US)
     }
 
+    private val duplicateStopWords = setOf(
+        "the", "and", "for", "about", "with", "from", "that", "this",
+        "your", "todo", "item", "items", "task", "tasks", "please",
+        "need", "should", "have", "into", "onto"
+    )
+
+    private fun stripPunctuation(text: String): String {
+        return text.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    /**
+     * Checks whether [candidate] matches or paraphrases any existing TODO in [existingTexts],
+     * ignoring punctuation, casing, containment, and common filler words.
+     */
+    fun isDuplicateTodo(candidate: String, existingTexts: Collection<String>): Boolean {
+        val candNorm = stripPunctuation(candidate)
+        if (candNorm.isEmpty()) return true
+        val candTokens = candNorm.split(' ')
+            .filter { it.length >= 3 && it !in duplicateStopWords }
+            .toSet()
+
+        for (existing in existingTexts) {
+            val existNorm = stripPunctuation(existing)
+            if (existNorm.isEmpty()) continue
+            if (candNorm == existNorm) return true
+            if (candNorm.length >= 12 && existNorm.length >= 12 &&
+                (candNorm.contains(existNorm) || existNorm.contains(candNorm))
+            ) {
+                return true
+            }
+            val existTokens = existNorm.split(' ')
+                .filter { it.length >= 3 && it !in duplicateStopWords }
+                .toSet()
+            if (candTokens.isNotEmpty() && existTokens.isNotEmpty()) {
+                val overlap = candTokens.intersect(existTokens).size
+                val minSize = minOf(candTokens.size, existTokens.size)
+                val unionSize = candTokens.size + existTokens.size - overlap
+                if ((unionSize > 0 && overlap.toDouble() / unionSize >= 0.65) ||
+                    (minSize >= 3 && overlap.toDouble() / minSize >= 0.75)
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private fun startOfDay(timeMs: Long): Calendar {
         return Calendar.getInstance().apply {
             timeInMillis = timeMs

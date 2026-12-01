@@ -6,6 +6,7 @@ import com.harkenizer.app.data.DefaultCategories
 import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.DigestPeriodType
 import com.harkenizer.app.data.TranscriptEntity
+import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.voice.SpeakerSegment
 import com.harkenizer.app.voice.VoiceProfile
 import kotlinx.coroutines.Dispatchers
@@ -214,6 +215,9 @@ class GeminiSummarizer {
             - Fix obvious speech-to-text typos and add natural punctuation, while staying faithful to what was actually said.
             $speakerSegmentsRule
 
+            Rules for "actionItems":
+            - ONLY include NEW tasks, commitments, or follow-ups created in this conversation. If this is a Gemini Live Q&A where Gemini is merely reading back existing to-dos, reminders, calendar events, or summaries of past recordings, return [].
+
             Set "isLowSubstance" to true ONLY if the recording has little to no lasting value—such as accidental noise, garbled fragments, one-line greetings, brief small talk ("okay thanks", "see you later"), or filler chatter with no useful information, ideas, decisions, or tasks. Otherwise set it to false.
 
             Draft Transcript:
@@ -369,7 +373,11 @@ class GeminiSummarizer {
                 append("--- [Recording ID: ").append(item.id).append(" | ")
                 append(timeFmt.format(Date(item.timestampMs))).append("] ")
                 append(item.title?.takeIf { it.isNotBlank() } ?: "Recording #${item.id}")
-                append(" (").append(item.category).append(") ---\n")
+                append(" (").append(item.category).append(")")
+                if (item.source == TranscriptSource.GEMINI_LIVE) {
+                    append(" [Gemini Live Q&A]")
+                }
+                append(" ---\n")
                 if (!item.summary.isNullOrBlank()) {
                     append("Summary: ").append(item.summary).append("\n")
                 }
@@ -402,6 +410,7 @@ class GeminiSummarizer {
             - Extract ONLY concrete, genuine tasks, follow-ups, commitments, or reminders from the recordings in "todoItems". Return an empty array [] if there are no clear tasks.
             - For each TODO in "todoItems", set "recordingId" to the numeric Recording ID from [Recording ID: N] that generated it (or null if synthesized across multiple recordings).
             - Merge duplicate or overlapping TODO items and phrase each one as a crisp imperative task starting with a verb.
+            - Do NOT re-extract or duplicate existing TODOs, calendar events, or reminders that Gemini merely read aloud during a [Gemini Live Q&A] recap.
             - Keep highlights specific and non-redundant (up to 6 items).
 
             Recordings ($periodLabel):

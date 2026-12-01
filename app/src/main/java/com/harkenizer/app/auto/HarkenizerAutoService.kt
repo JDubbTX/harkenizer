@@ -10,6 +10,7 @@ import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.media.MediaBrowserServiceCompat
+import androidx.media.session.MediaButtonReceiver
 import com.harkenizer.app.HarkenizerApp
 import com.harkenizer.app.MainActivity
 import com.harkenizer.app.R
@@ -113,6 +114,11 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
         }
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        MediaButtonReceiver.handleIntent(mediaSession, intent)
+        return super.onStartCommand(intent, flags, startId)
+    }
+
     override fun onDestroy() {
         mediaSession.isActive = false
         mediaSession.release()
@@ -125,7 +131,12 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
         clientUid: Int,
         rootHints: Bundle?
     ): BrowserRoot {
-        return BrowserRoot(AutoMediaCatalog.MEDIA_ID_ROOT, null)
+        val extras = Bundle().apply {
+            putBoolean("android.media.browse.CONTENT_STYLE_SUPPORTED", true)
+            putInt("android.media.browse.CONTENT_STYLE_BROWSABLE_HINT", 1)
+            putInt("android.media.browse.CONTENT_STYLE_PLAYABLE_HINT", 1)
+        }
+        return BrowserRoot(AutoMediaCatalog.MEDIA_ID_ROOT, extras)
     }
 
     override fun onLoadChildren(

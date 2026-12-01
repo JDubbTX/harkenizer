@@ -72,7 +72,7 @@ class HarkenizerApp : Application() {
         bleManager = OmiBleManager(this)
         modelDownloadManager = ModelDownloadManager(this)
         wavRecorder = WavRecorder(this)
-        audioPlayer = AudioPlayerManager()
+        audioPlayer = AudioPlayerManager(this)
         audioFileImporter = AudioFileImporter(this)
         transcriber = AlwaysOnTranscriber(wavRecorder)
         summarizer = GeminiSummarizer()

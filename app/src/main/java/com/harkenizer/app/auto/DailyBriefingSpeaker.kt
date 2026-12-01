@@ -2,6 +2,8 @@ package com.harkenizer.app.auto
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -18,6 +20,26 @@ import java.util.UUID
  * Speaks daily summary briefings over Android Auto's media stream using [TextToSpeech].
  */
 class DailyBriefingSpeaker(context: Context) {
+
+    private val audioManager =
+        context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    private val mediaAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
+    private val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        .setAudioAttributes(mediaAttributes)
+        .setAcceptsDelayedFocusGain(false)
+        .setOnAudioFocusChangeListener { change ->
+            if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+            ) {
+                stop()
+            }
+        }
+        .build()
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -36,17 +58,13 @@ class DailyBriefingSpeaker(context: Context) {
             configureAndMarkReady()
         } else {
             Log.w(TAG, "TextToSpeech init failed with status=$status")
+            abandonAudioFocus()
             _isSpeaking.value = false
         }
     }
 
     private fun configureAndMarkReady() {
-        tts.setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-        )
+        tts.setAudioAttributes(mediaAttributes)
         tts.language = Locale.getDefault()
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
@@ -55,6 +73,7 @@ class DailyBriefingSpeaker(context: Context) {
 
             override fun onDone(utteranceId: String?) {
                 if (utteranceId == null || utteranceId == lastUtteranceId) {
+                    abandonAudioFocus()
                     _isSpeaking.value = false
                 }
             }
@@ -62,12 +81,14 @@ class DailyBriefingSpeaker(context: Context) {
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
                 if (utteranceId == null || utteranceId == lastUtteranceId) {
+                    abandonAudioFocus()
                     _isSpeaking.value = false
                 }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
                 if (utteranceId == null || utteranceId == lastUtteranceId) {
+                    abandonAudioFocus()
                     _isSpeaking.value = false
                 }
             }
@@ -94,8 +115,14 @@ class DailyBriefingSpeaker(context: Context) {
     private fun enqueueSpeech(text: String) {
         val chunks = chunkText(text, MAX_UTTERANCE_CHARS)
         if (chunks.isEmpty()) {
+            abandonAudioFocus()
             _isSpeaking.value = false
             return
+        }
+        audioManager.requestAudioFocus(focusRequest)
+        val params = Bundle().apply {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }
         _isSpeaking.value = true
         chunks.forEachIndexed { index, chunk ->
@@ -104,7 +131,7 @@ class DailyBriefingSpeaker(context: Context) {
                 lastUtteranceId = uid
             }
             val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            tts.speak(chunk, mode, Bundle(), uid)
+            tts.speak(chunk, mode, params, uid)
         }
     }
 
@@ -114,12 +141,17 @@ class DailyBriefingSpeaker(context: Context) {
         if (ready) {
             runCatching { tts.stop() }
         }
+        abandonAudioFocus()
         _isSpeaking.value = false
     }
 
     fun release() {
         stop()
         runCatching { tts.shutdown() }
+    }
+
+    private fun abandonAudioFocus() {
+        runCatching { audioManager.abandonAudioFocusRequest(focusRequest) }
     }
 
     companion object {

@@ -381,13 +381,13 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
             state.isPlayingAudio ->
                 "Playing Recording" to "Harkenizer voice note playback"
             isRecording && state.listeningPaused ->
-                "Recording Paused" to "Tap Mic button to stop \u2022 Tap Sparkle for Gemini"
+                "Recording Paused" to "Tap Stop to finish \u2022 Tap Sparkle for Gemini"
             isRecording -> {
                 val src = app.bleManager.connectedDeviceName.value ?: "Vehicle Mic"
-                "Recording ($src)" to "Tap Stop Mic when finished \u2022 Tap Sparkle for Gemini"
+                "Recording ($src)" to "Tap Stop when finished \u2022 Tap Sparkle for Gemini"
             }
             else ->
-                "Harkenizer" to "Tap Sparkle for Gemini Live \u2022 Tap Mic to Record"
+                "Harkenizer" to "Tap Sparkle for Gemini Live \u2022 Tap Record to capture"
         }
 
         val artwork = AutoArtworkRenderer.render(visualState)

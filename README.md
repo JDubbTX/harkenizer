@@ -2,6 +2,8 @@
 
 **Harkenizer** is a native Kotlin + Jetpack Compose Android app for always-on conversation capture, speaker-diarized summarization, and real-time voice assistance. It **works standalone using your phone's built-in microphone** (no external hardware required) and also supports optional **BasedHardware Omi** wearable BLE pendants.
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support%20Harkenizer-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/JDubbTX)
+
 ---
 
 ## In Action
@@ -130,6 +132,15 @@ Community PRs are warmly welcomed for additional wearables — including **Limit
 - All recordings, offline transcripts, and Voice Profiles stay stored locally on your device (`android:allowBackup="false"` prevents Android Cloud Backup from syncing API keys or OAuth tokens).
 - Audio is only sent to Google Gemini when you summarize a recording or activate 2-way Gemini Live.
 - No analytics, telemetry, or third-party tracking SDKs.
+
+---
+
+## Support
+
+If you find Harkenizer useful and would like to support ongoing open-source development:
+
+- **[Buy Me a Coffee](https://buymeacoffee.com/JDubbTX)**
+- **[GitHub Sponsors](https://github.com/sponsors/jdubbtx)**
 
 ---
 

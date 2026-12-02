@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [TranscriptEntity::class, DigestEntity::class, TodoItemEntity::class],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class OmiDatabase : RoomDatabase() {
@@ -64,6 +64,13 @@ abstract class OmiDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE todo_items ADD COLUMN sourceTranscriptId INTEGER")
+                db.execSQL("ALTER TABLE todo_items ADD COLUMN sourceTranscriptTitle TEXT")
+            }
+        }
+
         fun getInstance(context: Context): OmiDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -71,7 +78,7 @@ abstract class OmiDatabase : RoomDatabase() {
                     OmiDatabase::class.java,
                     "harkenizer.db"
                 )
-                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

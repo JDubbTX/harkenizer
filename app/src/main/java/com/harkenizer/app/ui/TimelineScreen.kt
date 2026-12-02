@@ -7,6 +7,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,6 +73,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -81,6 +84,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harkenizer.app.audio.PlaybackState
@@ -93,6 +97,7 @@ import com.harkenizer.app.ui.timeline.AssignSpeakerVoiceDialog
 import com.harkenizer.app.ui.timeline.ScriptTranscriptView
 import com.harkenizer.app.ui.timeline.formatMs
 import com.harkenizer.app.voice.VoiceProfile
+import kotlinx.coroutines.delay
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -113,7 +118,10 @@ fun TimelineScreen(
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val importStatus by viewModel.importStatus.collectAsStateWithLifecycle()
     val voiceProfiles by viewModel.voiceProfiles.collectAsStateWithLifecycle()
+    val focusedRecordingId by viewModel.focusedRecordingId.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val listState = rememberLazyListState()
+    var highlightedRecordingId by remember { mutableStateOf<Long?>(null) }
 
     val audioPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -141,6 +149,20 @@ fun TimelineScreen(
             val matchStar = !starredOnly || item.isStarred
             val matchCat = categoryFilter == null || item.category == categoryFilter
             matchSource && matchStar && matchCat
+        }
+    }
+
+    LaunchedEffect(focusedRecordingId, transcripts) {
+        val targetId = focusedRecordingId ?: return@LaunchedEffect
+        val idx = transcripts.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            listState.animateScrollToItem(idx)
+            highlightedRecordingId = targetId
+            viewModel.clearFocusedRecording()
+            delay(2500L)
+            if (highlightedRecordingId == targetId) {
+                highlightedRecordingId = null
+            }
         }
     }
 
@@ -284,8 +306,22 @@ fun TimelineScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { viewModel.updateSearchQuery(it) },
-                placeholder = { Text("Search recordings, categories, #tags...") },
+                placeholder = {
+                    Text(
+                        text = "Search recordings, #tags...",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { viewModel.updateSearchQuery("") }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                        }
+                    }
+                } else null,
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -398,13 +434,14 @@ fun TimelineScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "As your Omi pendant captures speechâ€”or when you tap Import (or Share â†’ Audio â†’ Harkenizer from the Pixel Recorder app)â€”your recordings, transcripts, and Gemini summaries will appear here.",
+                    text = "As your Omi pendant captures speech\u2014or when you tap Import (or Share \u2192 Audio \u2192 Harkenizer from the Pixel Recorder app)\u2014your recordings, transcripts, and Gemini summaries will appear here.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -416,6 +453,7 @@ fun TimelineScreen(
                         voiceProfiles = voiceProfiles,
                         autoDeleteEnabled = settings.autoDeleteLowSubstance,
                         retentionDays = settings.lowSubstanceRetentionDays,
+                        isHighlighted = (item.id == highlightedRecordingId),
                         onPlayPause = { path -> viewModel.togglePlayRecording(item.id, path) },
                         onSeek = { posMs -> viewModel.seekRecording(item.id, posMs) },
                         onToggleStar = { viewModel.toggleStar(item.id, item.isStarred) },
@@ -539,6 +577,7 @@ private fun TranscriptSummaryCard(
     voiceProfiles: List<VoiceProfile>,
     autoDeleteEnabled: Boolean,
     retentionDays: Int,
+    isHighlighted: Boolean = false,
     onPlayPause: (String) -> Unit,
     onSeek: (Int) -> Unit,
     onToggleStar: () -> Unit,
@@ -563,6 +602,7 @@ private fun TranscriptSummaryCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(18.dp),
+        border = if (isHighlighted) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -628,7 +668,7 @@ private fun TranscriptSummaryCard(
                         }
                     }
                     Text(
-                        text = if (item.durationSeconds > 0) "$timeStr â€¢ ${item.durationSeconds}s" else timeStr,
+                        text = if (item.durationSeconds > 0) "$timeStr \u2022 ${item.durationSeconds}s" else timeStr,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -748,7 +788,7 @@ private fun TranscriptSummaryCard(
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "Low substance â€¢ auto-deletes in ${daysLeft}d (tap â˜… to keep)",
+                            text = "Low substance \u2022 auto-deletes in ${daysLeft}d (tap \u2605 to keep)",
                             style = MaterialTheme.typography.labelSmall,
                             color = AmberAccent,
                             fontWeight = FontWeight.Medium
@@ -892,7 +932,7 @@ private fun TranscriptSummaryCard(
                     )
                     keyPoints.forEach { pt ->
                         Text(
-                            text = "â€¢ $pt",
+                            text = "\u2022 $pt",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )

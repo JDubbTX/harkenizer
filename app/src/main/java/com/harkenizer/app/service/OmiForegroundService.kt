@@ -23,7 +23,10 @@ import com.harkenizer.app.HarkenizerApp
 import com.harkenizer.app.R
 import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.ble.OmiButtonEvent
+import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.SummaryStatus
+import com.harkenizer.app.data.TodoItemEntity
+import com.harkenizer.app.data.TodoSourceType
 import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.gemini.LiveSessionState
@@ -526,6 +529,32 @@ class OmiForegroundService : Service() {
                         status = SummaryStatus.DONE,
                         errorMessage = null
                     )
+                    if (latest.source != TranscriptSource.GEMINI_LIVE &&
+                        !summary.isLowSubstance &&
+                        summary.actionItems.isNotEmpty()
+                    ) {
+                        val recordingLabel = summary.title.ifBlank { "Recording #$id" }
+                        val todoDao = app.database.todoDao()
+                        val existingTexts = todoDao.getAllNow()
+                            .map { it.text }
+                            .toMutableList()
+                        for (rawAction in summary.actionItems) {
+                            val clean = rawAction.trim()
+                            if (clean.isBlank()) continue
+                            if (!DigestPeriodHelper.isDuplicateTodo(clean, existingTexts)) {
+                                todoDao.insert(
+                                    TodoItemEntity(
+                                        text = clean,
+                                        sourceType = TodoSourceType.RECORDING,
+                                        sourceLabel = recordingLabel,
+                                        sourceTranscriptId = id,
+                                        sourceTranscriptTitle = recordingLabel
+                                    )
+                                )
+                                existingTexts += clean
+                            }
+                        }
+                    }
                     return
                 }
 

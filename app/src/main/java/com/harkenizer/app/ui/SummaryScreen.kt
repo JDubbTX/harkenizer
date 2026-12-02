@@ -1,6 +1,7 @@
 package com.harkenizer.app.ui
 
 import android.widget.Toast
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Checklist
@@ -69,6 +71,7 @@ private enum class DigestFilter(val label: String) {
 @Composable
 fun SummaryScreen(
     viewModel: OmiViewModel,
+    onOpenRecording: (Long) -> Unit = {},
     onOpenUsageDialog: () -> Unit
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -110,7 +113,7 @@ fun SummaryScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Summary & TODOs",
+                        text = "Summaries & TODOs",
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -217,6 +220,7 @@ fun SummaryScreen(
                                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                         }
                                     },
+                                    onOpenRecording = onOpenRecording,
                                     onToggle = { viewModel.toggleTodoDone(item) },
                                     onDelete = { viewModel.deleteTodo(item.id) }
                                 )
@@ -246,6 +250,7 @@ fun SummaryScreen(
                                 completedTodos.forEach { item ->
                                     TodoRow(
                                         item = item,
+                                        onOpenRecording = onOpenRecording,
                                         onToggle = { viewModel.toggleTodoDone(item) },
                                         onDelete = { viewModel.deleteTodo(item.id) }
                                     )
@@ -434,6 +439,7 @@ private fun TodoRow(
     item: TodoItemEntity,
     showCloudSync: Boolean = false,
     onSyncCloud: () -> Unit = {},
+    onOpenRecording: (Long) -> Unit = {},
     onToggle: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -467,11 +473,36 @@ private fun TodoRow(
                         MaterialTheme.colorScheme.onSurface
                     }
                 )
-                Text(
-                    text = item.sourceLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                val transcriptId = item.sourceTranscriptId
+                if (transcriptId != null) {
+                    val recordingLabel = item.sourceTranscriptTitle?.takeIf { it.isNotBlank() } ?: "View recording"
+                    Row(
+                        modifier = Modifier
+                            .clickable { onOpenRecording(transcriptId) }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AudioFile,
+                            contentDescription = "Open source recording",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = recordingLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            textDecoration = TextDecoration.Underline
+                        )
+                    }
+                } else {
+                    Text(
+                        text = item.sourceLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
             if (showCloudSync) {
                 IconButton(onClick = onSyncCloud, modifier = Modifier.size(34.dp)) {

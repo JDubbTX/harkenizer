@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.BluetoothSearching
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Bluetooth
@@ -77,6 +78,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harkenizer.app.R
@@ -98,6 +101,7 @@ fun LiveScreen(
     onRequestPermissions: () -> Unit,
     onNavigateToSettings: () -> Unit,
     onNavigateToTodos: () -> Unit = {},
+    onOpenRecording: (Long) -> Unit = {},
     onOpenUsageDialog: () -> Unit
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -252,6 +256,7 @@ fun LiveScreen(
                 LiveTodosCard(
                     openTodos = openTodos,
                     onToggleTodo = { viewModel.toggleTodoDone(it) },
+                    onOpenRecording = onOpenRecording,
                     onViewAll = onNavigateToTodos
                 )
             }
@@ -462,6 +467,7 @@ private fun SttModelDownloadCard(
 private fun LiveTodosCard(
     openTodos: List<TodoItemEntity>,
     onToggleTodo: (TodoItemEntity) -> Unit,
+    onOpenRecording: (Long) -> Unit = {},
     onViewAll: () -> Unit
 ) {
     Card(
@@ -520,11 +526,39 @@ private fun LiveTodosCard(
                                 text = item.text,
                                 style = MaterialTheme.typography.bodyMedium
                             )
-                            Text(
-                                text = item.sourceLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            val transcriptId = item.sourceTranscriptId
+                            if (transcriptId != null) {
+                                val recordingLabel = item.sourceTranscriptTitle?.takeIf { it.isNotBlank() }
+                                    ?: "View recording"
+                                Row(
+                                    modifier = Modifier
+                                        .clickable { onOpenRecording(transcriptId) }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AudioFile,
+                                        contentDescription = "Open source recording",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = recordingLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        textDecoration = TextDecoration.Underline,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = item.sourceLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
@@ -532,7 +566,7 @@ private fun LiveTodosCard(
 
             if (openTodos.size > 3) {
                 Text(
-                    text = "+${openTodos.size - 3} more in Summary tab",
+                    text = "+${openTodos.size - 3} more in Summaries tab",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

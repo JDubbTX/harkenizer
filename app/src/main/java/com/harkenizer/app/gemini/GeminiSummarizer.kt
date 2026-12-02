@@ -3,8 +3,10 @@ package com.harkenizer.app.gemini
 import android.util.Base64
 import android.util.Log
 import com.harkenizer.app.data.DefaultCategories
+import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.DigestPeriodType
 import com.harkenizer.app.data.TranscriptEntity
+import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.voice.SpeakerSegment
 import com.harkenizer.app.voice.VoiceProfile
 import kotlinx.coroutines.Dispatchers
@@ -41,11 +43,17 @@ data class SummaryResult(
         speakerSegments.takeIf { it.isNotEmpty() }?.let { SpeakerSegment.listToJson(it) }
 }
 
+data class DigestTodoItem(
+    val text: String,
+    val sourceTranscriptId: Long? = null
+)
+
 data class PeriodDigestResult(
     val title: String,
     val summary: String,
     val highlights: List<String>,
     val todoItems: List<String>,
+    val todoEntries: List<DigestTodoItem> = todoItems.map { DigestTodoItem(it) },
     val inputTokens: Int = 0,
     val outputTokens: Int = 0
 )
@@ -207,6 +215,9 @@ class GeminiSummarizer {
             - Fix obvious speech-to-text typos and add natural punctuation, while staying faithful to what was actually said.
             $speakerSegmentsRule
 
+            Rules for "actionItems":
+            - ONLY include NEW tasks, commitments, or follow-ups created in this conversation. If this is a Gemini Live Q&A where Gemini is merely reading back existing to-dos, reminders, calendar events, or summaries of past recordings, return [].
+
             Set "isLowSubstance" to true ONLY if the recording has little to no lasting value—such as accidental noise, garbled fragments, one-line greetings, brief small talk ("okay thanks", "see you later"), or filler chatter with no useful information, ideas, decisions, or tasks. Otherwise set it to false.
 
             Draft Transcript:
@@ -359,9 +370,14 @@ class GeminiSummarizer {
         val corpusBuilder = StringBuilder()
         for (item in selected) {
             val block = buildString {
-                append("--- [").append(timeFmt.format(Date(item.timestampMs))).append("] ")
+                append("--- [Recording ID: ").append(item.id).append(" | ")
+                append(timeFmt.format(Date(item.timestampMs))).append("] ")
                 append(item.title?.takeIf { it.isNotBlank() } ?: "Recording #${item.id}")
-                append(" (").append(item.category).append(") ---\n")
+                append(" (").append(item.category).append(")")
+                if (item.source == TranscriptSource.GEMINI_LIVE) {
+                    append(" [Gemini Live Q&A]")
+                }
+                append(" ---\n")
                 if (!item.summary.isNullOrBlank()) {
                     append("Summary: ").append(item.summary).append("\n")
                 }
@@ -387,12 +403,14 @@ class GeminiSummarizer {
               "title": "Short descriptive $periodWord heading (3-7 words)",
               "summary": "Cohesive 2-5 sentence overview synthesizing main themes, decisions, and outcomes from $periodLabel",
               "highlights": ["Key highlight or decision 1", "Key highlight 2"],
-              "todoItems": ["Specific concrete action/TODO item 1", "Action/TODO item 2"]
+              "todoItems": [{"text": "Specific concrete action/TODO item 1", "recordingId": 42}]
             }
 
             Rules:
             - Extract ONLY concrete, genuine tasks, follow-ups, commitments, or reminders from the recordings in "todoItems". Return an empty array [] if there are no clear tasks.
+            - For each TODO in "todoItems", set "recordingId" to the numeric Recording ID from [Recording ID: N] that generated it (or null if synthesized across multiple recordings).
             - Merge duplicate or overlapping TODO items and phrase each one as a crisp imperative task starting with a verb.
+            - Do NOT re-extract or duplicate existing TODOs, calendar events, or reminders that Gemini merely read aloud during a [Gemini Live Q&A] recap.
             - Keep highlights specific and non-redundant (up to 6 items).
 
             Recordings ($periodLabel):
@@ -468,7 +486,7 @@ class GeminiSummarizer {
         }
     }
 
-    private fun parsePeriodDigestJson(raw: String, fallbackLabel: String): PeriodDigestResult {
+    internal fun parsePeriodDigestJson(raw: String, fallbackLabel: String): PeriodDigestResult {
         val cleaned = raw
             .removePrefix("```json")
             .removePrefix("```")
@@ -479,21 +497,53 @@ class GeminiSummarizer {
             val title = obj.optString("title").trim().ifBlank { "$fallbackLabel Summary" }
             val summary = obj.optString("summary").trim().ifBlank { cleaned }
             val highlights = jsonArrayToList(obj.optJSONArray("highlights")).take(6)
-            val todos = jsonArrayToList(obj.optJSONArray("todoItems")).distinct().take(12)
+            val todoEntries = parseDigestTodos(obj.optJSONArray("todoItems")).take(12)
             PeriodDigestResult(
                 title = title,
                 summary = summary,
                 highlights = highlights,
-                todoItems = todos
+                todoItems = todoEntries.map { it.text },
+                todoEntries = todoEntries
             )
         } catch (_: Exception) {
             PeriodDigestResult(
                 title = "$fallbackLabel Summary",
                 summary = cleaned,
                 highlights = emptyList(),
-                todoItems = emptyList()
+                todoItems = emptyList(),
+                todoEntries = emptyList()
             )
         }
+    }
+
+    private fun parseDigestTodos(arr: JSONArray?): List<DigestTodoItem> {
+        if (arr == null) return emptyList()
+        val seenKeys = HashSet<String>()
+        val result = ArrayList<DigestTodoItem>()
+        for (i in 0 until arr.length()) {
+            val raw = arr.opt(i) ?: continue
+            val entry = when (raw) {
+                is JSONObject -> {
+                    val text = raw.optString("text").trim()
+                    if (text.isBlank()) continue
+                    val recId = if (raw.isNull("recordingId")) {
+                        null
+                    } else {
+                        raw.optLong("recordingId", -1L).takeIf { it > 0L }
+                    }
+                    DigestTodoItem(text = text, sourceTranscriptId = recId)
+                }
+                else -> {
+                    val text = raw.toString().trim()
+                    if (text.isBlank()) continue
+                    DigestTodoItem(text = text, sourceTranscriptId = null)
+                }
+            }
+            if (seenKeys.add(DigestPeriodHelper.normalizeTodoKey(entry.text))) {
+                result += entry
+            }
+        }
+        return result
     }
 
     private fun mimeTypeForFile(file: File): String {

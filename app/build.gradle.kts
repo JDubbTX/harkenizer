@@ -21,18 +21,55 @@ fun localPropString(key: String): String {
         .replace("\"", "\\\"")
 }
 
+fun resolveBaseVersionName(): String {
+    return try {
+        val process = ProcessBuilder("git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*")
+            .directory(rootProject.projectDir)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().readText().trim()
+        if (process.waitFor() == 0 && output.startsWith("v") && output.length > 1) {
+            output.removePrefix("v")
+        } else {
+            "1.0.0"
+        }
+    } catch (_: Exception) {
+        "1.0.0"
+    }
+}
+
+fun resolveAutoBuildNumber(): Int {
+    val counterFile = rootProject.file(".gradle/build-number.txt")
+    val current = counterFile.takeIf { it.exists() }
+        ?.let { runCatching { it.readText().trim().toInt() }.getOrNull() }
+        ?.coerceAtLeast(1)
+        ?: 1
+    val isPackagingBuild = gradle.startParameter.taskNames.any { task ->
+        val lower = task.lowercase()
+        lower.contains("assemble") || lower.contains("bundle") || lower.contains("install")
+    }
+    return if (isPackagingBuild) {
+        val next = current + 1
+        counterFile.parentFile?.mkdirs()
+        counterFile.writeText(next.toString())
+        next
+    } else {
+        current
+    }
+}
+
 android {
     namespace = "com.harkenizer.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.harkenizer.app"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         val releaseVersionName = (project.findProperty("versionName") as String?)
-            ?.takeIf { it.isNotBlank() } ?: "1.0.0"
+            ?.takeIf { it.isNotBlank() } ?: resolveBaseVersionName()
         val releaseVersionCode = (project.findProperty("versionCode") as String?)
-            ?.toIntOrNull() ?: 1
+            ?.toIntOrNull() ?: resolveAutoBuildNumber()
         versionCode = releaseVersionCode
         versionName = releaseVersionName
 
@@ -121,6 +158,7 @@ dependencies {
 
     // AndroidX Core, Lifecycle, Activity
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.media:media:1.7.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")

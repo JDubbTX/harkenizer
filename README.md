@@ -4,6 +4,18 @@
 
 ---
 
+## In Action
+
+<p align="center">
+  <img src="docs/media/harkenizer-walkthrough.gif" alt="Harkenizer app walkthrough" width="280" />
+</p>
+
+| Live | Summaries & TODOs | Recordings | Settings & Connectors | Usage & Storage Stats |
+| :---: | :---: | :---: | :---: | :---: |
+| <img src="docs/media/screen-live.png" alt="Live screen" width="180" /> | <img src="docs/media/screen-summary.png" alt="Summary & TODOs screen" width="180" /> | <img src="docs/media/screen-recordings.png" alt="Recordings screen" width="180" /> | <img src="docs/media/screen-settings.png" alt="Settings & Connectors screen" width="180" /> | <img src="docs/media/screen-stats.png" alt="Usage & Storage Statistics modal" width="180" /> |
+
+---
+
 ## Features
 
 - **Standalone Phone Mic + Optional External Pendant**
@@ -24,9 +36,17 @@
 - **Push-Button 2-Way Gemini Live Voice + Live Memory + MCP Tools**
   - **Single-tap** your pendant button to start/stop a real-time 2-way voice conversation (`gemini-3.8-live`) with adaptive speaker-echo protection and automatic earbud routing (**double-tap** pauses/resumes always-on listening).
   - Queries your saved Harkenizer recordings on the fly (`RecordingMemoryTools`) and connects to **Remote Streamable HTTP MCP Servers** (OAuth 2.1 + PKCE, automatic local timezone localization for Microsoft Graph calendar/email times).
+- **Daily & Weekly Summaries + Prominent TODOs**
+  - View auto-generated or on-demand Daily and Weekly briefings in the **Summaries** tab alongside an interactive **To-Do List** surfaced on both **Summaries** and **Live** screens, with direct links back to source recordings and configurable first-open auto-generation toggles in Settings.
+- **Unified Connectors (Phone + Direct Google/M365 OAuth + MCP)**
+  - Claude-style **Connectors** hub in Settings with one-tap switches for zero-setup Phone actions (Calendar, Contacts, Calls, Alarms, Notifications), direct **Google** / **Microsoft 365** OAuth connections, and custom **Remote Streamable HTTP MCP Servers**.
+- **Usage & Storage Statistics + Smart Cleanup**
+  - Tap the top-right Usage Pie badge to view **Daily / Weekly / Monthly** API spend and recorded-time charts, token counts, and total storage used, plus a sortable storage cleanup list in Settings.
+- **Android Auto Companion**
+  - Hands-free Android Auto interface with a prominent **Start / Stop Vehicle Mic** button and steering-wheel voice interaction powered by Gemini.
 - **Native Voice Recorder Import & Quality-of-Life**
   - Import audio files or share directly from Google Pixel Recorder / Android Voice Recorder.
-  - Collapsible Settings categories, **Light / Dark / System** brightness modes + **5 color themes**, and a corner **Monthly Usage Pie Chart**.
+  - Collapsible Settings categories, **About Harkenizer** version info, and **Light / Dark / System** brightness modes + **5 color themes**.
 
 ---
 
@@ -53,15 +73,17 @@ Quick checklist (see the full walkthrough in **[docs/M365_MCP_SETUP.md](docs/M36
 
 ```text
 app/src/main/java/com/harkenizer/app/
-├── audio/    # Bluetooth SCO/LE Audio & USB-C mic router, WAV recorder, MediaPlayer, multi-format importer
-├── ble/      # Pluggable BleWearableDriver registry, Omi protocol/Opus decoder, GATT manager
-├── data/     # Room DB (v4 w/ migration), DataStore settings, monthly usage tracker
-├── gemini/   # Summarizer + speaker matching, Gemini Live WebSocket, memory tools
-├── mcp/      # Streamable HTTP MCP client, OAuth 2.1 + PKCE, schema bridge, TZ localizer
-├── service/  # Foreground service orchestrating BLE, STT, Live, retries & cleanup
-├── stt/      # Sherpa-ONNX streaming recognizer & one-tap model downloader
-├── ui/       # Jetpack Compose screens, collapsible Settings, Timeline, Live & charts
-└── voice/    # Voice Profile repository, audio clip slicer & mic sample recorder
+├── audio/        # Bluetooth SCO/LE Audio & USB-C mic router, WAV recorder, MediaPlayer, multi-format importer
+├── auto/         # Android Auto CarAppService & hands-free vehicle mic screen
+├── ble/          # Pluggable BleWearableDriver registry, Omi protocol/Opus decoder, GATT manager
+├── data/         # Room DB (v6 w/ migrations), DataStore settings, daily/monthly usage tracker
+├── gemini/       # Summarizer + speaker matching, Gemini Live WebSocket, memory & digest tools
+├── integrations/ # Unified Phone tools + Direct Google / Microsoft 365 OAuth connectors
+├── mcp/          # Streamable HTTP MCP client, OAuth 2.1 + PKCE, schema bridge, TZ localizer
+├── service/      # Foreground service orchestrating BLE, STT, Live, retries & cleanup
+├── stt/          # Sherpa-ONNX streaming recognizer & one-tap model downloader
+├── ui/           # Jetpack Compose screens, Summaries/TODOs, Settings/Connectors, Live & charts
+└── voice/        # Voice Profile repository, audio clip slicer & mic sample recorder
 ```
 
 ---

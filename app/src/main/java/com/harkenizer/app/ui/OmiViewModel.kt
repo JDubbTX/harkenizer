@@ -23,6 +23,7 @@ import com.harkenizer.app.data.RecordingStorageSummary
 import com.harkenizer.app.data.SummaryStatus
 import com.harkenizer.app.data.ThemeMode
 import com.harkenizer.app.data.TimeWindow
+import com.harkenizer.app.data.TodoGenerationLevel
 import com.harkenizer.app.data.TodoItemEntity
 import com.harkenizer.app.data.TodoSourceType
 import com.harkenizer.app.data.TranscriptEntity
@@ -888,6 +889,10 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { app.settingsRepository.setWeeklySummariesEnabled(enabled) }
     }
 
+    fun setTodoGenerationLevel(level: TodoGenerationLevel) {
+        viewModelScope.launch { app.settingsRepository.setTodoGenerationLevel(level) }
+    }
+
     fun clearDigestStatus() {
         _digestGenerationState.value = DigestGenerationState.Idle
     }
@@ -1003,7 +1008,8 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
             periodLabel = window.label,
             transcripts = recordings,
             apiKey = s.geminiApiKey,
-            model = s.summaryModel
+            model = s.summaryModel,
+            todoLevel = s.todoGenerationLevel
         )
         return digestRes.map { result ->
             app.usageTracker.recordSummaryUsage(s.summaryModel, result.inputTokens, result.outputTokens)
@@ -1023,34 +1029,37 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
 
-            val existingTexts = app.database.todoDao().getAllNow()
-                .map { it.text }
-                .toMutableList()
-            val recordingById = recordings.associateBy { it.id }
             var addedCount = 0
-            val sourcePrefix = if (periodType == DigestPeriodType.WEEKLY) "Weekly" else "Daily"
-            for (entry in result.todoEntries) {
-                val clean = entry.text.trim()
-                if (clean.isBlank()) continue
-                if (!DigestPeriodHelper.isDuplicateTodo(clean, existingTexts)) {
-                    val matchedId = entry.sourceTranscriptId?.takeIf { it in recordingById }
-                        ?: recordings.singleOrNull()?.id
-                    val matchedTitle = matchedId?.let { recId ->
-                        recordingById[recId]?.let { rec ->
-                            rec.title?.takeIf { it.isNotBlank() } ?: "Recording #$recId"
+            if (s.todoGenerationLevel.isEnabled) {
+                val existingTexts = app.database.todoDao().getAllNow()
+                    .map { it.text }
+                    .toMutableList()
+                val recordingById = recordings.associateBy { it.id }
+                val sourcePrefix = if (periodType == DigestPeriodType.WEEKLY) "Weekly" else "Daily"
+                val maxDigestTodos = s.todoGenerationLevel.maxDigestTodos(periodType)
+                for (entry in result.todoEntries.take(maxDigestTodos)) {
+                    val clean = entry.text.trim()
+                    if (clean.isBlank()) continue
+                    if (!DigestPeriodHelper.isDuplicateTodo(clean, existingTexts)) {
+                        val matchedId = entry.sourceTranscriptId?.takeIf { it in recordingById }
+                            ?: recordings.singleOrNull()?.id
+                        val matchedTitle = matchedId?.let { recId ->
+                            recordingById[recId]?.let { rec ->
+                                rec.title?.takeIf { it.isNotBlank() } ?: "Recording #$recId"
+                            }
                         }
-                    }
-                    app.database.todoDao().insert(
-                        TodoItemEntity(
-                            text = clean,
-                            sourceType = periodType,
-                            sourceLabel = "$sourcePrefix • ${window.label}",
-                            sourceTranscriptId = matchedId,
-                            sourceTranscriptTitle = matchedTitle
+                        app.database.todoDao().insert(
+                            TodoItemEntity(
+                                text = clean,
+                                sourceType = periodType,
+                                sourceLabel = "$sourcePrefix • ${window.label}",
+                                sourceTranscriptId = matchedId,
+                                sourceTranscriptTitle = matchedTitle
+                            )
                         )
-                    )
-                    existingTexts += clean
-                    addedCount++
+                        existingTexts += clean
+                        addedCount++
+                    }
                 }
             }
             addedCount

@@ -250,8 +250,8 @@ fun LiveScreen(
             )
         }
 
-        // Prominent To-Do Items Card
-        if (openTodos.isNotEmpty()) {
+        // Prominent To-Do Items Card (hidden when TODO generation is turned off)
+        if (settings.todoGenerationLevel.isEnabled && openTodos.isNotEmpty()) {
             item {
                 LiveTodosCard(
                     openTodos = openTodos,
@@ -566,7 +566,7 @@ private fun LiveTodosCard(
 
             if (openTodos.size > 3) {
                 Text(
-                    text = "+${openTodos.size - 3} more in Summaries tab",
+                    text = "+${openTodos.size - 3} more in TODOs tab",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

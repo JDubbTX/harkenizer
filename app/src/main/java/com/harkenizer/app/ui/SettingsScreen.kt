@@ -873,16 +873,18 @@ fun SettingsScreen(
             }
         }
 
-        // 3a-2. Daily & Weekly Summaries (Auto on first open + Manual now)
+        // 3a-2. Daily & Weekly Summaries (Auto on first open + Manual now) + TODO Volume
         item {
             val summarySubtitle = buildString {
                 append("Daily ")
                 append(if (settings.dailySummariesEnabled) "ON" else "OFF")
                 append(" • Weekly ")
                 append(if (settings.weeklySummariesEnabled) "ON" else "OFF")
+                append(" • TODOs: ")
+                append(settings.todoGenerationLevel.label)
             }
             SettingsSectionCard(
-                title = "Daily & Weekly Summaries",
+                title = "Summaries & TODOs",
                 subtitle = summarySubtitle,
                 icon = Icons.Rounded.Checklist,
                 expanded = "summaries" in expandedSections,
@@ -900,6 +902,13 @@ fun SettingsScreen(
                     subtitle = "Automatically summarize last week's recordings & extract TODOs the first time you open Harkenizer each week.",
                     checked = settings.weeklySummariesEnabled,
                     onCheckedChange = { viewModel.setWeeklySummariesEnabled(it) }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                TodoGenerationSlider(
+                    level = settings.todoGenerationLevel,
+                    onLevelChange = { viewModel.setTodoGenerationLevel(it) }
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)

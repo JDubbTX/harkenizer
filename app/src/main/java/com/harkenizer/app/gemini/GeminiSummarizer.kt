@@ -5,6 +5,7 @@ import android.util.Log
 import com.harkenizer.app.data.DefaultCategories
 import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.DigestPeriodType
+import com.harkenizer.app.data.TodoGenerationLevel
 import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.voice.SpeakerSegment
@@ -111,7 +112,8 @@ class GeminiSummarizer {
         apiKey: String,
         model: String,
         audioFilePath: String? = null,
-        voiceProfiles: List<VoiceProfile> = emptyList()
+        voiceProfiles: List<VoiceProfile> = emptyList(),
+        todoLevel: TodoGenerationLevel = TodoGenerationLevel.MEDIUM
     ): Result<SummaryResult> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Gemini API key is not set"))
@@ -193,6 +195,13 @@ class GeminiSummarizer {
             ""
         }
 
+        val actionItemsPromptField = if (todoLevel.isEnabled) {
+            "[\"Any specific task, reminder, or follow-up mentioned (empty array if none; at most ${todoLevel.maxRecordingTodos})\"]"
+        } else {
+            "[]"
+        }
+        val actionItemsRules = buildRecordingActionItemsRule(todoLevel)
+
         val prompt = """
             $sourceInstruction
             Return ONLY valid JSON with these exact fields:
@@ -200,7 +209,7 @@ class GeminiSummarizer {
               "title": "Short 3-6 word title",
               "summary": "Clear, concise 1-3 sentence summary of what was said",
               "keyPoints": ["Concise key point 1", "Concise key point 2"],
-              "actionItems": ["Any specific task, reminder, or follow-up mentioned (empty array if none)"],
+              "actionItems": $actionItemsPromptField,
               "category": "Pick the single best category from: $categoryList",
               "tags": ["0 to 3 short lowercase tags describing topics, people, or projects"],
               "isLowSubstance": false,
@@ -216,7 +225,7 @@ class GeminiSummarizer {
             $speakerSegmentsRule
 
             Rules for "actionItems":
-            - ONLY include NEW tasks, commitments, or follow-ups created in this conversation. If this is a Gemini Live Q&A where Gemini is merely reading back existing to-dos, reminders, calendar events, or summaries of past recordings, return [].
+            $actionItemsRules
 
             Set "isLowSubstance" to true ONLY if the recording has little to no lasting value—such as accidental noise, garbled fragments, one-line greetings, brief small talk ("okay thanks", "see you later"), or filler chatter with no useful information, ideas, decisions, or tasks. Otherwise set it to false.
 
@@ -332,7 +341,7 @@ class GeminiSummarizer {
                 val outputTokens = usageMeta?.optInt("candidatesTokenCount", 0) ?: 0
 
                 Result.success(
-                    parseSummaryJson(text).copy(
+                    parseSummaryJson(text, todoLevel.maxRecordingTodos).copy(
                         inputTokens = inputTokens,
                         outputTokens = outputTokens
                     )
@@ -354,7 +363,8 @@ class GeminiSummarizer {
         periodLabel: String,
         transcripts: List<TranscriptEntity>,
         apiKey: String,
-        model: String
+        model: String,
+        todoLevel: TodoGenerationLevel = TodoGenerationLevel.MEDIUM
     ): Result<PeriodDigestResult> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Gemini API key is not set"))
@@ -396,6 +406,12 @@ class GeminiSummarizer {
         }
 
         val periodWord = if (periodType == DigestPeriodType.WEEKLY) "weekly" else "daily"
+        val digestTodoPromptField = if (todoLevel.isEnabled) {
+            """[{"text": "Specific concrete action/TODO item 1", "recordingId": 42}]"""
+        } else {
+            "[]"
+        }
+        val digestTodoRules = buildDigestTodoRules(periodType, todoLevel)
         val prompt = """
             Review the user's recorded conversations and notes for $periodLabel and write a cohesive $periodWord briefing with clear, actionable TODO items.
             Return ONLY valid JSON with these exact fields:
@@ -403,14 +419,11 @@ class GeminiSummarizer {
               "title": "Short descriptive $periodWord heading (3-7 words)",
               "summary": "Cohesive 2-5 sentence overview synthesizing main themes, decisions, and outcomes from $periodLabel",
               "highlights": ["Key highlight or decision 1", "Key highlight 2"],
-              "todoItems": [{"text": "Specific concrete action/TODO item 1", "recordingId": 42}]
+              "todoItems": $digestTodoPromptField
             }
 
             Rules:
-            - Extract ONLY concrete, genuine tasks, follow-ups, commitments, or reminders from the recordings in "todoItems". Return an empty array [] if there are no clear tasks.
-            - For each TODO in "todoItems", set "recordingId" to the numeric Recording ID from [Recording ID: N] that generated it (or null if synthesized across multiple recordings).
-            - Merge duplicate or overlapping TODO items and phrase each one as a crisp imperative task starting with a verb.
-            - Do NOT re-extract or duplicate existing TODOs, calendar events, or reminders that Gemini merely read aloud during a [Gemini Live Q&A] recap.
+            $digestTodoRules
             - Keep highlights specific and non-redundant (up to 6 items).
 
             Recordings ($periodLabel):
@@ -473,7 +486,11 @@ class GeminiSummarizer {
                 val outputTokens = usageMeta?.optInt("candidatesTokenCount", 0) ?: 0
 
                 Result.success(
-                    parsePeriodDigestJson(text, periodLabel).copy(
+                    parsePeriodDigestJson(
+                        raw = text,
+                        fallbackLabel = periodLabel,
+                        maxTodoItems = todoLevel.maxDigestTodos(periodType)
+                    ).copy(
                         inputTokens = inputTokens,
                         outputTokens = outputTokens
                     )
@@ -486,7 +503,54 @@ class GeminiSummarizer {
         }
     }
 
-    internal fun parsePeriodDigestJson(raw: String, fallbackLabel: String): PeriodDigestResult {
+    internal fun buildRecordingActionItemsRule(todoLevel: TodoGenerationLevel): String {
+        val sharedLiveQaRule =
+            "- ONLY include NEW tasks, commitments, or follow-ups created in this conversation. If this is a Gemini Live Q&A where Gemini is merely reading back existing to-dos, reminders, calendar events, or summaries of past recordings, return []."
+        return when (todoLevel) {
+            TodoGenerationLevel.OFF ->
+                "- TODO generation is currently DISABLED by the user. ALWAYS return [] for \"actionItems\"."
+            TodoGenerationLevel.LOW -> """
+                - TODO volume is set to LOW: be very selective and include ONLY critical commitments, urgent tasks, or explicit deadlines (at most ${todoLevel.maxRecordingTodos} items; prefer [] if nothing urgent was committed).
+                $sharedLiveQaRule
+            """.trimIndent()
+            TodoGenerationLevel.MEDIUM -> """
+                - TODO volume is set to MEDIUM: include clear, concrete tasks, commitments, or follow-ups (at most ${todoLevel.maxRecordingTodos} items; empty array [] if none).
+                $sharedLiveQaRule
+            """.trimIndent()
+            TodoGenerationLevel.HIGH -> """
+                - TODO volume is set to HIGH: thoroughly capture specific tasks, reminders, follow-up ideas, and next steps mentioned (up to ${todoLevel.maxRecordingTodos} items; empty array [] if none).
+                $sharedLiveQaRule
+            """.trimIndent()
+        }
+    }
+
+    internal fun buildDigestTodoRules(periodType: String, todoLevel: TodoGenerationLevel): String {
+        if (!todoLevel.isEnabled) {
+            return "- TODO generation is currently DISABLED by the user. ALWAYS return [] for \"todoItems\"."
+        }
+        val maxItems = todoLevel.maxDigestTodos(periodType)
+        val volumeGuidance = when (todoLevel) {
+            TodoGenerationLevel.OFF -> ""
+            TodoGenerationLevel.LOW ->
+                "- TODO volume is set to LOW: be very selective and include ONLY critical commitments, urgent tasks, or explicit deadlines (at most $maxItems items; return [] if there are none)."
+            TodoGenerationLevel.MEDIUM ->
+                "- TODO volume is set to MEDIUM: extract concrete, genuine tasks, follow-ups, commitments, or reminders (at most $maxItems items; return [] if there are no clear tasks)."
+            TodoGenerationLevel.HIGH ->
+                "- TODO volume is set to HIGH: thoroughly extract tasks, reminders, follow-ups, commitments, and helpful next steps across the recordings (at most $maxItems items; return [] if there are none)."
+        }
+        return """
+            $volumeGuidance
+            - For each TODO in "todoItems", set "recordingId" to the numeric Recording ID from [Recording ID: N] that generated it (or null if synthesized across multiple recordings).
+            - Merge duplicate or overlapping TODO items and phrase each one as a crisp imperative task starting with a verb.
+            - Do NOT re-extract or duplicate existing TODOs, calendar events, or reminders that Gemini merely read aloud during a [Gemini Live Q&A] recap.
+        """.trimIndent()
+    }
+
+    internal fun parsePeriodDigestJson(
+        raw: String,
+        fallbackLabel: String,
+        maxTodoItems: Int = 12
+    ): PeriodDigestResult {
         val cleaned = raw
             .removePrefix("```json")
             .removePrefix("```")
@@ -497,7 +561,11 @@ class GeminiSummarizer {
             val title = obj.optString("title").trim().ifBlank { "$fallbackLabel Summary" }
             val summary = obj.optString("summary").trim().ifBlank { cleaned }
             val highlights = jsonArrayToList(obj.optJSONArray("highlights")).take(6)
-            val todoEntries = parseDigestTodos(obj.optJSONArray("todoItems")).take(12)
+            val todoEntries = if (maxTodoItems <= 0) {
+                emptyList()
+            } else {
+                parseDigestTodos(obj.optJSONArray("todoItems")).take(maxTodoItems)
+            }
             PeriodDigestResult(
                 title = title,
                 summary = summary,
@@ -558,7 +626,10 @@ class GeminiSummarizer {
         }
     }
 
-    private fun parseSummaryJson(raw: String): SummaryResult {
+    internal fun parseSummaryJson(
+        raw: String,
+        maxActionItems: Int = TodoGenerationLevel.MEDIUM.maxRecordingTodos
+    ): SummaryResult {
         val cleaned = raw
             .removePrefix("```json")
             .removePrefix("```")
@@ -570,7 +641,11 @@ class GeminiSummarizer {
             val title = obj.optString("title").ifBlank { "Captured Note" }
             val summary = obj.optString("summary").ifBlank { cleaned }
             val keyPoints = jsonArrayToList(obj.optJSONArray("keyPoints"))
-            val actionItems = jsonArrayToList(obj.optJSONArray("actionItems"))
+            val actionItems = if (maxActionItems <= 0) {
+                emptyList()
+            } else {
+                jsonArrayToList(obj.optJSONArray("actionItems")).take(maxActionItems)
+            }
             val category = obj.optString("category").trim().ifBlank { "Other" }
             val tags = jsonArrayToList(obj.optJSONArray("tags"))
                 .map { it.lowercase().removePrefix("#").trim() }

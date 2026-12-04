@@ -37,6 +37,69 @@ enum class ColorTheme(val key: String, val label: String) {
     }
 }
 
+enum class TodoGenerationLevel(
+    val key: String,
+    val label: String,
+    val sliderIndex: Int,
+    val description: String,
+    val maxRecordingTodos: Int,
+    val maxDailyDigestTodos: Int,
+    val maxWeeklyDigestTodos: Int
+) {
+    OFF(
+        key = "off",
+        label = "Off",
+        sliderIndex = 0,
+        description = "Disabled — hides the TODOs tab and skips extracting TODOs from summaries",
+        maxRecordingTodos = 0,
+        maxDailyDigestTodos = 0,
+        maxWeeklyDigestTodos = 0
+    ),
+    LOW(
+        key = "low",
+        label = "Low",
+        sliderIndex = 1,
+        description = "Only critical commitments & explicit deadlines (up to 2 per recording, 3–5 per digest)",
+        maxRecordingTodos = 2,
+        maxDailyDigestTodos = 3,
+        maxWeeklyDigestTodos = 5
+    ),
+    MEDIUM(
+        key = "medium",
+        label = "Medium",
+        sliderIndex = 2,
+        description = "Balanced extraction of concrete tasks & follow-ups (up to 4 per recording, 6–8 per digest)",
+        maxRecordingTodos = 4,
+        maxDailyDigestTodos = 6,
+        maxWeeklyDigestTodos = 8
+    ),
+    HIGH(
+        key = "high",
+        label = "High",
+        sliderIndex = 3,
+        description = "Thorough capture of tasks, reminders & follow-up ideas (up to 8 per recording, 12–15 per digest)",
+        maxRecordingTodos = 8,
+        maxDailyDigestTodos = 12,
+        maxWeeklyDigestTodos = 15
+    );
+
+    val isEnabled: Boolean
+        get() = this != OFF
+
+    fun maxDigestTodos(periodType: String): Int =
+        if (periodType == DigestPeriodType.WEEKLY) maxWeeklyDigestTodos else maxDailyDigestTodos
+
+    companion object {
+        fun fromKey(key: String?): TodoGenerationLevel =
+            entries.firstOrNull { it.key == key } ?: MEDIUM
+
+        fun fromSliderIndex(index: Int): TodoGenerationLevel {
+            val clamped = index.coerceIn(0, entries.lastIndex)
+            return entries.firstOrNull { it.sliderIndex == clamped } ?: MEDIUM
+        }
+    }
+}
+
 data class AppSettings(
     val geminiApiKey: String = "",
     val summaryModel: String = DEFAULT_SUMMARY_MODEL,
@@ -56,7 +119,8 @@ data class AppSettings(
     val dailySummariesEnabled: Boolean = true,
     val weeklySummariesEnabled: Boolean = true,
     val lastDailySummaryCheckKey: String = "",
-    val lastWeeklySummaryCheckKey: String = ""
+    val lastWeeklySummaryCheckKey: String = "",
+    val todoGenerationLevel: TodoGenerationLevel = TodoGenerationLevel.MEDIUM
 ) {
     companion object {
         const val DEFAULT_SUMMARY_MODEL = "gemini-3.8-flash"
@@ -99,6 +163,7 @@ class SettingsRepository(private val context: Context) {
         val WEEKLY_SUMMARIES_ENABLED = booleanPreferencesKey("weekly_summaries_enabled")
         val LAST_DAILY_SUMMARY_CHECK_KEY = stringPreferencesKey("last_daily_summary_check_key")
         val LAST_WEEKLY_SUMMARY_CHECK_KEY = stringPreferencesKey("last_weekly_summary_check_key")
+        val TODO_GENERATION_LEVEL = stringPreferencesKey("todo_generation_level")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -131,7 +196,8 @@ class SettingsRepository(private val context: Context) {
             dailySummariesEnabled = prefs[Keys.DAILY_SUMMARIES_ENABLED] ?: true,
             weeklySummariesEnabled = prefs[Keys.WEEKLY_SUMMARIES_ENABLED] ?: true,
             lastDailySummaryCheckKey = prefs[Keys.LAST_DAILY_SUMMARY_CHECK_KEY] ?: "",
-            lastWeeklySummaryCheckKey = prefs[Keys.LAST_WEEKLY_SUMMARY_CHECK_KEY] ?: ""
+            lastWeeklySummaryCheckKey = prefs[Keys.LAST_WEEKLY_SUMMARY_CHECK_KEY] ?: "",
+            todoGenerationLevel = TodoGenerationLevel.fromKey(prefs[Keys.TODO_GENERATION_LEVEL])
         )
     }
 
@@ -217,5 +283,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setLastWeeklySummaryCheckKey(key: String) {
         context.dataStore.edit { it[Keys.LAST_WEEKLY_SUMMARY_CHECK_KEY] = key }
+    }
+
+    suspend fun setTodoGenerationLevel(level: TodoGenerationLevel) {
+        context.dataStore.edit { it[Keys.TODO_GENERATION_LEVEL] = level.key }
     }
 }

@@ -1,6 +1,7 @@
 package com.harkenizer.app.auto
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -37,5 +38,17 @@ class HarkenizerAutoCatalogTest {
             AutoMediaCatalog.ACTION_TOGGLE_VEHICLE_RECORDING,
             AutoMediaCatalog.ACTION_TOGGLE_GEMINI_LIVE
         )
+    }
+
+    @Test
+    fun isAndroidAutoClientPackage_identifiesCarHostsAndRejectsOthers() {
+        assertTrue(HarkenizerAutoService.isAndroidAutoClientPackage("com.google.android.projection.gearhead"))
+        assertTrue(HarkenizerAutoService.isAndroidAutoClientPackage("com.android.car"))
+        assertTrue(HarkenizerAutoService.isAndroidAutoClientPackage("com.google.android.apps.automotive"))
+        assertTrue(HarkenizerAutoService.isAndroidAutoClientPackage("com.example.gearhead.test"))
+        assertFalse(HarkenizerAutoService.isAndroidAutoClientPackage(null))
+        assertFalse(HarkenizerAutoService.isAndroidAutoClientPackage(""))
+        assertFalse(HarkenizerAutoService.isAndroidAutoClientPackage("com.harkenizer.app"))
+        assertFalse(HarkenizerAutoService.isAndroidAutoClientPackage("com.spotify.music"))
     }
 }

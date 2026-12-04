@@ -1,7 +1,10 @@
 package com.harkenizer.app.auto
 
 import android.app.PendingIntent
+import android.app.UiModeManager
+import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.support.v4.media.MediaBrowserCompat
@@ -28,6 +31,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -78,6 +83,7 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
 
     private data class AutoUiState(
         val liveState: LiveSessionState,
+        val activeAudioRoute: String?,
         val isPlayingAudio: Boolean,
         val listeningPaused: Boolean,
         val bleState: BleConnectionState,
@@ -160,9 +166,14 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
         }
 
         scope.launch {
-            combine(hardwareFlow, briefingFlow) { hw, br ->
+            combine(
+                hardwareFlow,
+                briefingFlow,
+                app.liveSession.activeAudioRoute
+            ) { hw, br, activeAudioRoute ->
                 AutoUiState(
                     liveState = hw.liveState,
+                    activeAudioRoute = activeAudioRoute,
                     isPlayingAudio = hw.isPlayingAudio,
                     listeningPaused = hw.listeningPaused,
                     bleState = hw.bleState,
@@ -191,6 +202,7 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
     }
 
     override fun onDestroy() {
+        _isAutoConnected.value = false
         briefingJob?.cancel()
         previewJob?.cancel()
         briefingSpeaker.release()
@@ -205,6 +217,9 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
         clientUid: Int,
         rootHints: Bundle?
     ): BrowserRoot {
+        if (isAndroidAutoClientPackage(clientPackageName) || isSystemCarMode(this)) {
+            _isAutoConnected.value = true
+        }
         val extras = Bundle().apply {
             putBoolean("android.media.browse.CONTENT_STYLE_SUPPORTED", true)
             putInt("android.media.browse.CONTENT_STYLE_BROWSABLE_HINT", 1)
@@ -312,6 +327,7 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
     }
 
     private fun startOrToggleGeminiLive() {
+        markAutoSessionActiveIfTriggered()
         briefingJob?.cancel()
         briefingSpeaker.stop()
         if (!OmiForegroundService.isRunning.value) {
@@ -321,11 +337,21 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
     }
 
     private fun ensureGeminiLiveStarted() {
+        markAutoSessionActiveIfTriggered()
         briefingJob?.cancel()
         briefingSpeaker.stop()
         val current = app.liveSession.state.value
         if (current == LiveSessionState.IDLE || current == LiveSessionState.ERROR) {
             startOrToggleGeminiLive()
+        }
+    }
+
+    private fun markAutoSessionActiveIfTriggered() {
+        if (!isConnectedToCar(this)) {
+            val browserPkg = runCatching { currentBrowserInfo.packageName }.getOrNull()
+            if (browserPkg == null || isAndroidAutoClientPackage(browserPkg)) {
+                _isAutoConnected.value = true
+            }
         }
     }
 
@@ -497,6 +523,7 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
         }
 
         override fun onCustomAction(action: String?, extras: Bundle?) {
+            _isAutoConnected.value = true
             when (action) {
                 AutoMediaCatalog.ACTION_TOGGLE_GEMINI_LIVE -> startOrToggleGeminiLive()
                 AutoMediaCatalog.ACTION_TOGGLE_VEHICLE_RECORDING -> toggleVehicleRecording()
@@ -504,10 +531,12 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
         }
 
         override fun onPlayFromSearch(query: String?, extras: Bundle?) {
+            _isAutoConnected.value = true
             ensureGeminiLiveStarted()
         }
 
         override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
+            _isAutoConnected.value = true
             when (mediaId) {
                 AutoMediaCatalog.MEDIA_ID_TOGGLE_RECORDING -> toggleVehicleRecording()
                 AutoMediaCatalog.MEDIA_ID_TALK_GEMINI -> startOrToggleGeminiLive()
@@ -559,8 +588,15 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
         val (title, subtitle) = when {
             liveState == LiveSessionState.CONNECTING ->
                 "Gemini Live" to "Connecting voice assistant..."
-            liveState == LiveSessionState.LISTENING ->
-                "Gemini Live \u2022 Listening" to "Speak now \u2022 Tap Stop to end conversation"
+            liveState == LiveSessionState.LISTENING -> {
+                val route = state.activeAudioRoute?.takeIf { it.isNotBlank() }
+                val listeningSubtitle = if (route != null) {
+                    "$route \u2022 Tap Stop to end"
+                } else {
+                    "Speak now \u2022 Tap Stop to end conversation"
+                }
+                "Gemini Live \u2022 Listening" to listeningSubtitle
+            }
             liveState == LiveSessionState.SPEAKING ->
                 "Gemini Live \u2022 Speaking" to "Tap Stop to end conversation"
             liveState == LiveSessionState.ERROR ->
@@ -667,5 +703,29 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
     private fun TranscriptEntity.displayTitle(): String {
         return title?.takeIf { it.isNotBlank() }
             ?: transcript.trim().replace('\n', ' ').take(42).ifBlank { "Recording #$id" }
+    }
+
+    companion object {
+        private val _isAutoConnected = MutableStateFlow(false)
+        val isAutoConnected: StateFlow<Boolean> = _isAutoConnected.asStateFlow()
+
+        fun isAndroidAutoClientPackage(packageName: String?): Boolean {
+            if (packageName.isNullOrBlank()) return false
+            val pkg = packageName.lowercase()
+            return pkg == "com.google.android.projection.gearhead" ||
+                pkg == "com.android.car" ||
+                pkg == "com.google.android.apps.automotive" ||
+                pkg.contains("gearhead") ||
+                pkg.contains("projection")
+        }
+
+        fun isConnectedToCar(context: Context): Boolean {
+            return isSystemCarMode(context) || _isAutoConnected.value
+        }
+
+        private fun isSystemCarMode(context: Context): Boolean {
+            val uiMode = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            return uiMode?.currentModeType == Configuration.UI_MODE_TYPE_CAR
+        }
     }
 }

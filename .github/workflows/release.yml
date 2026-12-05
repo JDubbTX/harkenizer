@@ -184,8 +184,19 @@ jobs:
             --generate-notes \
             ${PRERELEASE_FLAG}
 
+      - name: Check Google Play credentials
+        id: play_creds
+        env:
+          PLAY_SA_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -n "$PLAY_SA_JSON" ]; then
+            echo "has_play_secret=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_play_secret=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish AAB to Google Play (${{ inputs.play_track }})
-        if: ${{ inputs.play_track != 'none' && needs.build-and-test.outputs.has_aab == 'true' && secrets.PLAY_SERVICE_ACCOUNT_JSON != '' }}
+        if: ${{ inputs.play_track != 'none' && needs.build-and-test.outputs.has_aab == 'true' && steps.play_creds.outputs.has_play_secret == 'true' }}
         uses: r0adkll/upload-google-play@v1
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
@@ -195,7 +206,7 @@ jobs:
           status: completed
 
       - name: Google Play upload skipped notice
-        if: ${{ inputs.play_track != 'none' && (needs.build-and-test.outputs.has_aab != 'true' || secrets.PLAY_SERVICE_ACCOUNT_JSON == '') }}
+        if: ${{ inputs.play_track != 'none' && (needs.build-and-test.outputs.has_aab != 'true' || steps.play_creds.outputs.has_play_secret != 'true') }}
         run: |
           echo "Google Play upload was skipped because release signing secrets (KEYSTORE_BASE64) or PLAY_SERVICE_ACCOUNT_JSON are not configured yet."
           echo "See docs/PLAY_STORE_PUBLISHING.md for the step-by-step Google Play setup guide."

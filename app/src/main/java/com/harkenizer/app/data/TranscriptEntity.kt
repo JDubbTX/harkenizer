@@ -6,6 +6,7 @@ import com.harkenizer.app.voice.SpeakerSegment
 import org.json.JSONArray
 
 object SummaryStatus {
+    const val QUEUED = "QUEUED"
     const val PENDING = "PENDING"
     const val SUMMARIZING = "SUMMARIZING"
     const val RETRYING = "RETRYING"

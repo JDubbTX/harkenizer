@@ -135,6 +135,10 @@ class GeminiLiveSession(private val context: Context) {
     private var currentModelTranscript = StringBuilder()
     private val inputBytesCounter = AtomicLong(0L)
     private val outputBytesCounter = AtomicLong(0L)
+    private val lastVoiceActivityMs = AtomicLong(0L)
+    private val lastSessionActivityMs = AtomicLong(0L)
+    private var idleWatchdogJob: Job? = null
+    private var onIdleTimeoutCallback: (() -> Unit)? = null
     private var loggedFirstChunk = false
     private var toolsJson: JSONArray? = null
     private var toolExecutor: (suspend (String, JSONObject) -> JSONObject)? = null
@@ -155,7 +159,8 @@ class GeminiLiveSession(private val context: Context) {
         usePendantMic: Boolean,
         preferCarAudio: Boolean = false,
         tools: JSONArray? = null,
-        onExecuteTool: (suspend (name: String, args: JSONObject) -> JSONObject)? = null
+        onExecuteTool: (suspend (name: String, args: JSONObject) -> JSONObject)? = null,
+        onIdleTimeout: (() -> Unit)? = null
     ) {
         if (apiKey.isBlank()) {
             _errorMessage.value = "Add your Gemini API key in Settings to start a live voice conversation."
@@ -167,6 +172,7 @@ class GeminiLiveSession(private val context: Context) {
 
         toolsJson = tools
         toolExecutor = onExecuteTool
+        onIdleTimeoutCallback = onIdleTimeout
 
         _errorMessage.value = null
         _turns.value = emptyList()
@@ -174,6 +180,9 @@ class GeminiLiveSession(private val context: Context) {
         currentModelTranscript.clear()
         inputBytesCounter.set(0L)
         outputBytesCounter.set(0L)
+        val now = System.currentTimeMillis()
+        lastVoiceActivityMs.set(now)
+        lastSessionActivityMs.set(now)
         loggedFirstChunk = false
         setupComplete = false
         lastPreferCarAudio = preferCarAudio
@@ -299,27 +308,41 @@ class GeminiLiveSession(private val context: Context) {
             }
         }
         chunkToSend?.let { rawChunk ->
-            val gatedChunk = applySpeakerEchoGateIfNeeded(rawChunk)
-            sendAudioChunk(gatedChunk)
+            processAndMaybeSendOutgoingChunk(rawChunk)
         }
     }
 
     /**
-     * Suppresses Gemini's own echoed speaker audio on Bluetooth/car HFP or loudspeaker paths
-     * so Gemini doesn't barge-in on itself, while letting sustained loud human speech break through.
+     * Applies speaker-echo protection and suppresses sustained dead silence after a 3-second
+     * hangover so Gemini Live does not continuously burn $3/M audio tokens when nobody is talking.
      */
-    private fun applySpeakerEchoGateIfNeeded(chunk: ByteArray): ByteArray {
+    private fun processAndMaybeSendOutgoingChunk(rawChunk: ByteArray) {
+        val now = System.currentTimeMillis()
+        val inputRms = computePcm16BytesRms(rawChunk)
         val gate = echoGate
-        if (!gate.enabled) return chunk
-        val inputRms = computePcm16BytesRms(chunk)
-        return when (gate.evaluateInput(inputRms, System.currentTimeMillis())) {
-            LiveEchoGate.GateDecision.PASS -> chunk
-            LiveEchoGate.GateDecision.BARGE_IN -> {
-                Log.i(TAG, "Local human barge-in detected (rms=%.2f)".format(inputRms))
-                flushAudioPlayback()
-                chunk
+
+        if (gate.enabled) {
+            when (gate.evaluateInput(inputRms, now)) {
+                LiveEchoGate.GateDecision.PASS -> Unit
+                LiveEchoGate.GateDecision.BARGE_IN -> {
+                    Log.i(TAG, "Local human barge-in detected (rms=%.2f)".format(inputRms))
+                    flushAudioPlayback()
+                }
+                LiveEchoGate.GateDecision.SUPPRESS -> {
+                    if (now - lastVoiceActivityMs.get() <= SUPPRESSED_SILENCE_HANGOVER_MS) {
+                        sendAudioChunk(silenceChunk)
+                    }
+                    return
+                }
             }
-            LiveEchoGate.GateDecision.SUPPRESS -> silenceChunk
+        }
+
+        if (inputRms >= LIVE_VOICE_RMS_THRESHOLD) {
+            lastVoiceActivityMs.set(now)
+            lastSessionActivityMs.set(now)
+            sendAudioChunk(rawChunk)
+        } else if (now - lastVoiceActivityMs.get() <= SILENCE_HANGOVER_MS) {
+            sendAudioChunk(rawChunk)
         }
     }
 
@@ -457,6 +480,10 @@ class GeminiLiveSession(private val context: Context) {
             if (root.has("setupComplete")) {
                 Log.i(TAG, "Gemini Live setupComplete received — ready for 2-way voice!")
                 setupComplete = true
+                val now = System.currentTimeMillis()
+                lastVoiceActivityMs.set(now)
+                lastSessionActivityMs.set(now)
+                startIdleWatchdog()
                 _state.value = LiveSessionState.LISTENING
                 if (usePhoneMic) {
                     phoneMicStartJob?.cancel()
@@ -549,6 +576,7 @@ class GeminiLiveSession(private val context: Context) {
                                 rms = computePcm16BytesRms(pcmBytes),
                                 nowMs = System.currentTimeMillis()
                             )
+                            lastSessionActivityMs.set(System.currentTimeMillis())
                             _state.value = LiveSessionState.SPEAKING
                             playbackChannel?.trySend(pcmBytes)
                         }
@@ -576,6 +604,7 @@ class GeminiLiveSession(private val context: Context) {
         val functionCalls = toolCall.optJSONArray("functionCalls") ?: return
         val executor = toolExecutor ?: return
         val ws = webSocket ?: return
+        lastSessionActivityMs.set(System.currentTimeMillis())
 
         scope.launch {
             val responsesArray = JSONArray()
@@ -1150,8 +1179,7 @@ class GeminiLiveSession(private val context: Context) {
                     val read = recorder.read(buf, 0, buf.size)
                     if (read > 0) {
                         val rawChunk = if (read == buf.size) buf else buf.copyOf(read)
-                        val gatedChunk = applySpeakerEchoGateIfNeeded(rawChunk)
-                        sendAudioChunk(gatedChunk)
+                        processAndMaybeSendOutgoingChunk(rawChunk)
                     }
                 }
             }
@@ -1182,8 +1210,26 @@ class GeminiLiveSession(private val context: Context) {
         phoneAudioRecord = null
     }
 
+    private fun startIdleWatchdog() {
+        idleWatchdogJob?.cancel()
+        idleWatchdogJob = scope.launch {
+            while (isActive && setupComplete) {
+                kotlinx.coroutines.delay(5_000L)
+                if (!setupComplete || !isActive()) break
+                val idleMs = System.currentTimeMillis() - lastSessionActivityMs.get()
+                if (idleMs >= IDLE_TIMEOUT_MS) {
+                    Log.i(TAG, "Gemini Live idle for ${idleMs / 1000}s; auto-ending session to save credits")
+                    onIdleTimeoutCallback?.invoke()
+                    break
+                }
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun cleanupResources() {
+        idleWatchdogJob?.cancel()
+        idleWatchdogJob = null
         phoneMicStartJob?.cancel()
         phoneMicStartJob = null
         commRouteReadyDeferred?.cancel()
@@ -1285,5 +1331,9 @@ class GeminiLiveSession(private val context: Context) {
         private const val INPUT_CHUNK_BYTES = 3200 // 100ms @ 16kHz 16-bit mono
         private const val COMM_ROUTE_WAIT_TIMEOUT_MS = 1200L
         private const val DUCKED_OUTPUT_VOLUME = 0.25f
+        private const val LIVE_VOICE_RMS_THRESHOLD = 0.012f
+        private const val SILENCE_HANGOVER_MS = 3_000L
+        private const val SUPPRESSED_SILENCE_HANGOVER_MS = 1_500L
+        private const val IDLE_TIMEOUT_MS = 45_000L
     }
 }

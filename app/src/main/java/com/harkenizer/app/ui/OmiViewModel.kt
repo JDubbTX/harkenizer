@@ -13,11 +13,13 @@ import com.harkenizer.app.ble.OmiAudioCodec
 import com.harkenizer.app.ble.OmiButtonEvent
 import com.harkenizer.app.ble.ScannedOmiDevice
 import com.harkenizer.app.data.AppSettings
+import com.harkenizer.app.data.AutoSummarySchedule
 import com.harkenizer.app.data.ColorTheme
 import com.harkenizer.app.data.DigestEntity
 import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.DigestPeriodType
 import com.harkenizer.app.data.GeminiUsageSnapshot
+import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.RecordingStorageItem
 import com.harkenizer.app.data.RecordingStorageSummary
 import com.harkenizer.app.data.SummaryStatus
@@ -30,6 +32,7 @@ import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.gemini.LiveChatTurn
 import com.harkenizer.app.gemini.LiveSessionState
+import com.harkenizer.app.gemini.NanoStatus
 import com.harkenizer.app.gemini.VoicePreviewState
 import com.harkenizer.app.integrations.DirectIntegrationsState
 import com.harkenizer.app.mcp.McpAuthType
@@ -134,6 +137,16 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
     val modelStatus: StateFlow<ModelStatus> = app.modelDownloadManager.status
     val sttReady: StateFlow<Boolean> = app.transcriber.isInitialized
     val liveTranscript: StateFlow<String> = app.transcriber.liveTranscript
+    val nanoPromptStatus: StateFlow<NanoStatus> = app.nanoEngine.promptStatus
+    val nanoSpeechStatus: StateFlow<NanoStatus> = app.nanoEngine.speechStatus
+    val queuedSummaryCount: StateFlow<Int> = app.database.transcriptDao().observeQueuedCount()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+
+    init {
+        viewModelScope.launch {
+            app.nanoEngine.refreshAvailability()
+        }
+    }
 
     val liveSessionState: StateFlow<LiveSessionState> = app.liveSession.state
     val liveTurns: StateFlow<List<LiveChatTurn>> = app.liveSession.turns
@@ -354,6 +367,25 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         OmiForegroundService.retrySummary(app, transcriptId)
     }
 
+    fun runSummaryBatchNow() {
+        OmiForegroundService.runSummaryBatchNow(app)
+    }
+
+    fun retranscribeWithCloudApi(transcriptId: Long) {
+        OmiForegroundService.retranscribeWithCloudApi(app, transcriptId)
+    }
+
+    fun retranscribeWithNano(transcriptId: Long) {
+        OmiForegroundService.retranscribeWithNano(app, transcriptId)
+    }
+
+    fun downloadGeminiNano() {
+        viewModelScope.launch {
+            app.nanoEngine.ensurePromptModelReady()
+            app.nanoEngine.ensureSpeechModelReady()
+        }
+    }
+
     fun deleteTranscript(id: Long) {
         viewModelScope.launch {
             val entity = app.database.transcriptDao().getById(id)
@@ -494,7 +526,7 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
                                 transcript = transcriptText,
                                 title = decoded.displayName.substringBeforeLast('.'),
                                 durationSeconds = decoded.durationSeconds,
-                                summaryStatus = SummaryStatus.PENDING,
+                                summaryStatus = SummaryStatus.QUEUED,
                                 source = TranscriptSource.IMPORTED,
                                 audioFilePath = decoded.savedFilePath
                             )
@@ -893,6 +925,26 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { app.settingsRepository.setTodoGenerationLevel(level) }
     }
 
+    fun setProcessingMode(mode: ProcessingMode) {
+        viewModelScope.launch { app.settingsRepository.setProcessingMode(mode) }
+    }
+
+    fun setAutoSummarySchedule(schedule: AutoSummarySchedule) {
+        viewModelScope.launch { app.settingsRepository.setAutoSummarySchedule(schedule) }
+    }
+
+    fun setOnlyCaptureRealConversations(enabled: Boolean) {
+        viewModelScope.launch { app.settingsRepository.setOnlyCaptureRealConversations(enabled) }
+    }
+
+    fun setMinConversationWords(words: Int) {
+        viewModelScope.launch { app.settingsRepository.setMinConversationWords(words) }
+    }
+
+    fun setMinConversationSeconds(seconds: Int) {
+        viewModelScope.launch { app.settingsRepository.setMinConversationSeconds(seconds) }
+    }
+
     fun clearDigestStatus() {
         _digestGenerationState.value = DigestGenerationState.Idle
     }
@@ -906,7 +958,11 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val s = app.settingsRepository.getSettings()
-                if (s.geminiApiKey.isBlank()) return@launch
+                if (app.nanoEngine.promptStatus.value is NanoStatus.Checking) {
+                    app.nanoEngine.refreshAvailability()
+                }
+                val effectiveMode = ProcessingMode.resolveEffectiveMode(s.processingMode, app.nanoEngine.isNanoSupported)
+                if (effectiveMode != ProcessingMode.ON_DEVICE_NANO && s.geminiApiKey.isBlank()) return@launch
 
                 val nowMs = System.currentTimeMillis()
                 val today = DigestPeriodHelper.todayWindow(nowMs)
@@ -970,7 +1026,11 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         if (_digestGenerationState.value is DigestGenerationState.Generating) return
         viewModelScope.launch {
             val s = app.settingsRepository.getSettings()
-            if (s.geminiApiKey.isBlank()) {
+            if (app.nanoEngine.promptStatus.value is NanoStatus.Checking) {
+                app.nanoEngine.refreshAvailability()
+            }
+            val effectiveMode = ProcessingMode.resolveEffectiveMode(s.processingMode, app.nanoEngine.isNanoSupported)
+            if (effectiveMode != ProcessingMode.ON_DEVICE_NANO && s.geminiApiKey.isBlank()) {
                 _digestGenerationState.value = DigestGenerationState.Error("Add your Gemini API key in Settings first.")
                 return@launch
             }
@@ -1003,16 +1063,40 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         recordings: List<TranscriptEntity>,
         s: AppSettings
     ): Result<Int> {
-        val digestRes = app.summarizer.generatePeriodDigest(
-            periodType = periodType,
-            periodLabel = window.label,
-            transcripts = recordings,
-            apiKey = s.geminiApiKey,
-            model = s.summaryModel,
-            todoLevel = s.todoGenerationLevel
-        )
+        val effectiveMode = ProcessingMode.resolveEffectiveMode(s.processingMode, app.nanoEngine.isNanoSupported)
+        val digestRes = if (effectiveMode == ProcessingMode.ON_DEVICE_NANO) {
+            val nanoRes = app.nanoEngine.generatePeriodDigest(
+                periodType = periodType,
+                periodLabel = window.label,
+                transcripts = recordings,
+                todoLevel = s.todoGenerationLevel
+            )
+            if (nanoRes.isFailure && s.processingMode == ProcessingMode.AUTO && s.geminiApiKey.isNotBlank()) {
+                app.summarizer.generatePeriodDigest(
+                    periodType = periodType,
+                    periodLabel = window.label,
+                    transcripts = recordings,
+                    apiKey = s.geminiApiKey,
+                    model = s.summaryModel,
+                    todoLevel = s.todoGenerationLevel
+                )
+            } else {
+                nanoRes
+            }
+        } else {
+            app.summarizer.generatePeriodDigest(
+                periodType = periodType,
+                periodLabel = window.label,
+                transcripts = recordings,
+                apiKey = s.geminiApiKey,
+                model = s.summaryModel,
+                todoLevel = s.todoGenerationLevel
+            )
+        }
         return digestRes.map { result ->
-            app.usageTracker.recordSummaryUsage(s.summaryModel, result.inputTokens, result.outputTokens)
+            if (result.inputTokens > 0 || result.outputTokens > 0) {
+                app.usageTracker.recordSummaryUsage(s.summaryModel, result.inputTokens, result.outputTokens)
+            }
             val existing = app.database.digestDao().getByPeriod(periodType, window.key)
             app.database.digestDao().upsert(
                 DigestEntity(

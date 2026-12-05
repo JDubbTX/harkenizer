@@ -185,15 +185,6 @@ class UsageTracker(private val context: Context) {
         }
     }
 
-    private fun summaryRatePerMillion(model: String): Pair<Double, Double> {
-        val lower = model.lowercase()
-        return when {
-            lower.contains("pro") -> 1.25 to 10.00
-            lower.contains("2.0-flash") -> 0.10 to 0.40
-            else -> 0.30 to 2.50 // gemini-3.8-flash default
-        }
-    }
-
     private fun liveAudioRatePerMillion(model: String): Pair<Double, Double> {
         val lower = model.lowercase()
         return when {
@@ -204,6 +195,16 @@ class UsageTracker(private val context: Context) {
 
     companion object {
         private const val MAX_HISTORY_DAYS = 366
+
+        internal fun summaryRatePerMillion(model: String): Pair<Double, Double> {
+            val lower = model.lowercase()
+            return when {
+                lower.contains("pro") -> 1.25 to 10.00
+                lower.contains("flash-lite") -> 0.30 to 1.20
+                lower.contains("2.0-flash") -> 0.10 to 0.40
+                else -> 0.75 to 3.75 // gemini-3.8-flash GCP list price ($0.75 in / $3.75 out)
+            }
+        }
 
         fun currentDayKey(nowMs: Long = System.currentTimeMillis()): String =
             SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))

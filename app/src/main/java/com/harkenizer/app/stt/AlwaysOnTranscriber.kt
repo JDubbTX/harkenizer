@@ -61,6 +61,9 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
     @Volatile
     private var isPaused: Boolean = false
 
+    @Volatile
+    private var filterConfig: ConversationFilterConfig = ConversationFilterConfig()
+
     private val _isInitialized = MutableStateFlow(false)
     val isInitialized: StateFlow<Boolean> = _isInitialized.asStateFlow()
 
@@ -75,6 +78,10 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
 
     fun setSilenceTimeoutSeconds(seconds: Int) {
         silenceTimeoutMs = (seconds.coerceIn(4, 120)) * 1000L
+    }
+
+    fun setConversationFilterConfig(config: ConversationFilterConfig) {
+        filterConfig = config
     }
 
     fun setPaused(paused: Boolean) {
@@ -166,9 +173,9 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
                     rec.reset(st)
                 }
 
-                // Auto-split very long continuous monologues (> 3 minutes) so summaries arrive promptly
+                // Auto-split very long continuous monologues (> 10 minutes)
                 if (segmentStartMs > 0L && now - segmentStartMs >= MAX_SEGMENT_DURATION_MS) {
-                    finalizeCurrentSegmentInternal()
+                    finalizeCurrentSegmentInternal(forceSave = false)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error during Sherpa-ONNX decode", e)
@@ -176,9 +183,9 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
         }
     }
 
-    fun finalizeNow() {
+    fun finalizeNow(forceSave: Boolean = true) {
         scope.launch {
-            finalizeCurrentSegmentInternal()
+            finalizeCurrentSegmentInternal(forceSave = forceSave)
         }
     }
 
@@ -256,7 +263,7 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
                 if (hasText && lastSpeechUpdateMs > 0L) {
                     val elapsedSilence = System.currentTimeMillis() - lastSpeechUpdateMs
                     if (elapsedSilence >= silenceTimeoutMs) {
-                        finalizeCurrentSegmentInternal()
+                        finalizeCurrentSegmentInternal(forceSave = false)
                     }
                 }
             }
@@ -291,7 +298,7 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
         _liveTranscript.value = combined
     }
 
-    private fun finalizeCurrentSegmentInternal() {
+    private fun finalizeCurrentSegmentInternal(forceSave: Boolean = false) {
         if (currentPartial.isNotEmpty()) {
             appendUtterance(currentPartial)
             currentPartial = ""
@@ -299,8 +306,9 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
         val finalText = finalizedUtterances.toString().trim()
         finalizedUtterances.clear()
 
-        val durationSec = if (segmentStartMs > 0L) {
-            ((System.currentTimeMillis() - segmentStartMs) / 1000L).toInt().coerceAtLeast(1)
+        // Measure active speech window excluding trailing silence watchdog wait
+        val activeSpeechSec = if (segmentStartMs > 0L && lastSpeechUpdateMs >= segmentStartMs) {
+            ((lastSpeechUpdateMs - segmentStartMs) / 1000L).toInt().coerceAtLeast(1)
         } else {
             1
         }
@@ -317,13 +325,19 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
         } catch (_: Exception) {
         }
 
-        // Ignore 1-character noise blips and discard their temp audio file
         val wordCount = finalText.split(Regex("\\s+")).count { it.isNotBlank() }
-        if (finalText.length >= 6 && wordCount >= 2) {
+        val keep = ConversationFilter.shouldKeepConversation(
+            text = finalText,
+            activeSpeechSeconds = activeSpeechSec,
+            config = filterConfig,
+            forceSave = forceSave
+        )
+        if (keep) {
             val savedAudioPath = wavRecorder.finishAndSave()
-            Log.i(TAG, "Finalized transcript (${durationSec}s, $wordCount words, audio=$savedAudioPath): $finalText")
-            _completedTranscripts.tryEmit(CompletedTranscript(finalText, durationSec, savedAudioPath))
+            Log.i(TAG, "Finalized transcript (${activeSpeechSec}s speech, $wordCount words, audio=$savedAudioPath): $finalText")
+            _completedTranscripts.tryEmit(CompletedTranscript(finalText, activeSpeechSec, savedAudioPath))
         } else {
+            Log.d(TAG, "Discarded short/noise segment (${activeSpeechSec}s speech, $wordCount words)")
             wavRecorder.discardActive()
         }
     }
@@ -358,6 +372,6 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
 
     companion object {
         private const val TAG = "AlwaysOnTranscriber"
-        private const val MAX_SEGMENT_DURATION_MS = 180_000L
+        private const val MAX_SEGMENT_DURATION_MS = 600_000L
     }
 }

@@ -55,6 +55,7 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
@@ -97,13 +98,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harkenizer.app.BuildConfig
 import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.data.AppSettings
+import com.harkenizer.app.data.AutoSummarySchedule
 import com.harkenizer.app.data.ColorTheme
+import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.RecordingStorageItem
 import com.harkenizer.app.data.StorageSortBy
 import com.harkenizer.app.data.ThemeMode
 import com.harkenizer.app.data.formatDurationShort
 import com.harkenizer.app.data.formatHumanBytes
 import com.harkenizer.app.data.sortStorageItems
+import com.harkenizer.app.gemini.NanoStatus
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -145,6 +149,9 @@ fun SettingsScreen(
     val digestGenState by viewModel.digestGenerationState.collectAsStateWithLifecycle()
     val directIntegrations by viewModel.directIntegrations.collectAsStateWithLifecycle()
     val directAuthBusy by viewModel.directAuthBusy.collectAsStateWithLifecycle()
+    val nanoPromptStatus by viewModel.nanoPromptStatus.collectAsStateWithLifecycle()
+    val nanoSpeechStatus by viewModel.nanoSpeechStatus.collectAsStateWithLifecycle()
+    val queuedSummaryCount by viewModel.queuedSummaryCount.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var apiKeyDraft by remember { mutableStateOf(settings.geminiApiKey) }
@@ -311,6 +318,168 @@ fun SettingsScreen(
                             label = { Text(palette.label) }
                         )
                     }
+                }
+            }
+        }
+
+        // 0b. AI Mode, Batch Schedule & Cost Control
+        item {
+            val isNanoSupported = nanoPromptStatus is NanoStatus.Available ||
+                nanoPromptStatus is NanoStatus.Downloadable ||
+                nanoPromptStatus is NanoStatus.Downloading
+            val effectiveMode = ProcessingMode.resolveEffectiveMode(settings.processingMode, isNanoSupported)
+            val modeLabel = if (settings.processingMode == ProcessingMode.AUTO) {
+                "Auto (${effectiveMode.shortLabel})"
+            } else {
+                effectiveMode.shortLabel
+            }
+            val queueSuffix = if (queuedSummaryCount > 0) " • $queuedSummaryCount queued" else ""
+            SettingsSectionCard(
+                title = "AI Mode & Cost Control",
+                subtitle = "$modeLabel • ${settings.autoSummarySchedule.shortLabel}$queueSuffix",
+                icon = Icons.Rounded.Schedule,
+                expanded = "cost_control" in expandedSections,
+                onToggle = { toggleSection("cost_control") }
+            ) {
+                val (nanoBadgeText, nanoBadgeColor) = when (val st = nanoPromptStatus) {
+                    NanoStatus.Checking -> "Checking Gemini Nano support on this phone..." to MaterialTheme.colorScheme.onSurfaceVariant
+                    NanoStatus.Available -> "Gemini Nano Ready on this device — Free & Offline ($0/day)" to MaterialTheme.colorScheme.tertiary
+                    NanoStatus.Downloadable -> "Gemini Nano supported on this phone — tap Download for free offline summaries" to MaterialTheme.colorScheme.primary
+                    is NanoStatus.Downloading -> {
+                        val mb = st.bytesDownloaded / (1024f * 1024f)
+                        if (mb > 0.1f) {
+                            "Downloading Gemini Nano (%.1f MB)...".format(Locale.US, mb) to MaterialTheme.colorScheme.primary
+                        } else {
+                            "Downloading Gemini Nano via AICore..." to MaterialTheme.colorScheme.primary
+                        }
+                    }
+                    is NanoStatus.Unavailable -> "Gemini Nano unavailable (${st.reason}) — Auto uses Low-Cost Cloud" to MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Surface(
+                    color = nanoBadgeColor.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = nanoBadgeText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = nanoBadgeColor,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (nanoPromptStatus is NanoStatus.Downloadable || nanoSpeechStatus is NanoStatus.Downloadable) {
+                            FilledTonalButton(
+                                onClick = { viewModel.downloadGeminiNano() },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Download Gemini Nano (Free On-Device)")
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Processing Mode",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ProcessingMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.processingMode == mode,
+                            onClick = { viewModel.setProcessingMode(mode) },
+                            label = { Text(mode.shortLabel) }
+                        )
+                    }
+                }
+                Text(
+                    text = if (settings.processingMode == ProcessingMode.AUTO) {
+                        "Auto active: ${effectiveMode.label} — ${effectiveMode.description}"
+                    } else {
+                        settings.processingMode.description
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                Text(
+                    text = "Auto-Summary Batch Schedule",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AutoSummarySchedule.entries.forEach { schedule ->
+                        FilterChip(
+                            selected = settings.autoSummarySchedule == schedule,
+                            onClick = { viewModel.setAutoSummarySchedule(schedule) },
+                            label = { Text(schedule.label) }
+                        )
+                    }
+                }
+                Text(
+                    text = if (settings.autoSummarySchedule == AutoSummarySchedule.MANUAL_ONLY) {
+                        "Manual only: transcripts stay saved locally with $0 automatic API spend until you tap Summarize."
+                    } else {
+                        "Conversations queue locally and batch together ${settings.autoSummarySchedule.label.lowercase()} to cut overhead."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (queuedSummaryCount > 0) {
+                    Button(
+                        onClick = {
+                            viewModel.runSummaryBatchNow()
+                            Toast.makeText(context, "Summarizing $queuedSummaryCount queued recording(s)...", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Summarize Queued Now ($queuedSummaryCount)")
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                ToggleRow(
+                    title = "Only capture real conversations",
+                    subtitle = "Discard short ambient blips, TV snippets, and filler chatter before saving or summarizing.",
+                    checked = settings.onlyCaptureRealConversations,
+                    onCheckedChange = { viewModel.setOnlyCaptureRealConversations(it) }
+                )
+
+                if (settings.onlyCaptureRealConversations) {
+                    Text(
+                        text = "Minimum ${settings.minConversationWords} words",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Slider(
+                        value = settings.minConversationWords.toFloat(),
+                        onValueChange = { viewModel.setMinConversationWords(it.toInt()) },
+                        valueRange = 5f..80f
+                    )
+
+                    Text(
+                        text = "Minimum ${settings.minConversationSeconds}s of active speech",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Slider(
+                        value = settings.minConversationSeconds.toFloat(),
+                        onValueChange = { viewModel.setMinConversationSeconds(it.toInt()) },
+                        valueRange = 3f..45f
+                    )
                 }
             }
         }
@@ -805,14 +974,14 @@ fun SettingsScreen(
                 onToggle = { toggleSection("pendant") }
             ) {
                 Text(
-                    text = "Auto-summarize after ${settings.silenceTimeoutSeconds}s of silence",
+                    text = "End conversation after ${settings.silenceTimeoutSeconds}s of silence",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium
                 )
                 Slider(
                     value = settings.silenceTimeoutSeconds.toFloat(),
                     onValueChange = { viewModel.setSilenceTimeoutSeconds(it.toInt()) },
-                    valueRange = 4f..60f
+                    valueRange = 4f..90f
                 )
 
                 ToggleRow(

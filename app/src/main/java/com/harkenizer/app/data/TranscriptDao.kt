@@ -148,6 +148,12 @@ interface TranscriptDao {
     @Query("SELECT * FROM transcripts WHERE timestampMs >= :startMs AND timestampMs < :endMs ORDER BY timestampMs ASC")
     suspend fun getInRange(startMs: Long, endMs: Long): List<TranscriptEntity>
 
+    @Query("SELECT * FROM transcripts WHERE summaryStatus IN ('QUEUED', 'PENDING') ORDER BY timestampMs ASC LIMIT :limit")
+    suspend fun getQueuedForSummary(limit: Int = 20): List<TranscriptEntity>
+
+    @Query("SELECT COUNT(*) FROM transcripts WHERE summaryStatus IN ('QUEUED', 'PENDING')")
+    fun observeQueuedCount(): Flow<Int>
+
     @Query("DELETE FROM transcripts")
     suspend fun deleteAll()
 }

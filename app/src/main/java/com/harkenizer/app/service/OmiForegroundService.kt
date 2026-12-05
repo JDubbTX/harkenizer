@@ -502,7 +502,8 @@ class OmiForegroundService : Service() {
                     apiKey = settings.geminiApiKey,
                     model = settings.summaryModel,
                     audioFilePath = entry.audioFilePath,
-                    voiceProfiles = voiceProfiles
+                    voiceProfiles = voiceProfiles,
+                    todoLevel = settings.todoGenerationLevel
                 )
 
                 val summary = result.getOrNull()
@@ -539,7 +540,8 @@ class OmiForegroundService : Service() {
                         status = SummaryStatus.DONE,
                         errorMessage = null
                     )
-                    if (latest.source != TranscriptSource.GEMINI_LIVE &&
+                    if (settings.todoGenerationLevel.isEnabled &&
+                        latest.source != TranscriptSource.GEMINI_LIVE &&
                         !summary.isLowSubstance &&
                         summary.actionItems.isNotEmpty()
                     ) {
@@ -548,7 +550,7 @@ class OmiForegroundService : Service() {
                         val existingTexts = todoDao.getAllNow()
                             .map { it.text }
                             .toMutableList()
-                        for (rawAction in summary.actionItems) {
+                        for (rawAction in summary.actionItems.take(settings.todoGenerationLevel.maxRecordingTodos)) {
                             val clean = rawAction.trim()
                             if (clean.isBlank()) continue
                             if (!DigestPeriodHelper.isDuplicateTodo(clean, existingTexts)) {

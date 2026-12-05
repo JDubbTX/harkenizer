@@ -428,7 +428,8 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
                     periodLabel = window.label,
                     transcripts = recs,
                     apiKey = settings.geminiApiKey,
-                    model = settings.summaryModel
+                    model = settings.summaryModel,
+                    todoLevel = settings.todoGenerationLevel
                 )
                 val digestResult = res.getOrNull()
                 if (digestResult != null) {

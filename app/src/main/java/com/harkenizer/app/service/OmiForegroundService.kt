@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import com.harkenizer.app.MainActivity
 import com.harkenizer.app.HarkenizerApp
 import com.harkenizer.app.R
+import com.harkenizer.app.auto.HarkenizerAutoService
 import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.ble.OmiButtonEvent
 import com.harkenizer.app.data.DigestPeriodHelper
@@ -350,6 +351,13 @@ class OmiForegroundService : Service() {
             return
         }
 
+        // Stop any active voice-note playback so media focus doesn't collide with Gemini Live
+        if (app.audioPlayer.playbackState.value.isPlaying) {
+            app.audioPlayer.stop()
+        }
+
+        val isCarConnected = HarkenizerAutoService.isConnectedToCar(app)
+
         // Release built-in phone mic if active so Gemini Live can capture with AEC cleanly
         resumePhoneMicAfterLive = app.bleManager.pausePhoneMicForLive()
 
@@ -422,7 +430,8 @@ class OmiForegroundService : Service() {
             }
         }
 
-        val usePendantMic = settings.usePendantMicForLive &&
+        val usePendantMic = !isCarConnected &&
+            settings.usePendantMicForLive &&
             !app.bleManager.isUsingPhoneMic.value &&
             (app.bleManager.connectionState.value == BleConnectionState.STREAMING ||
                 app.bleManager.connectionState.value == BleConnectionState.CONNECTED)
@@ -433,6 +442,7 @@ class OmiForegroundService : Service() {
             voiceName = settings.liveVoice,
             systemInstruction = settings.systemPrompt + contextBlock,
             usePendantMic = usePendantMic,
+            preferCarAudio = isCarConnected,
             tools = combinedTools,
             onExecuteTool = { name, args ->
                 val mcpBinding = mcpBindingMap[name]

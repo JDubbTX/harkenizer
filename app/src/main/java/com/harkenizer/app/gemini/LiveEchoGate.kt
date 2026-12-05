@@ -76,24 +76,25 @@ class LiveEchoGate(
     companion object {
         /**
          * Builds a route-appropriate echo gate:
-         * - Wired/USB headset with phone mic: disabled (isolated acoustic path).
-         * - Bluetooth / car HFP-SCO/A2DP audio: aggressive gating (long cabin tail + 3-chunk barge-in).
+         * - Wired/USB headset with phone mic (outside car mode): disabled (isolated acoustic path).
+         * - Bluetooth / car HFP-SCO/A2DP or car speaker audio: aggressive gating (long cabin tail + 3-chunk barge-in).
          * - Phone loudspeaker or pendant near loudspeaker: moderate gating.
          */
         fun forRoute(
             usePendantMic: Boolean,
             hasWiredHeadphones: Boolean,
-            hasBluetoothAudio: Boolean
+            hasBluetoothAudio: Boolean,
+            isCarAudio: Boolean = false
         ): LiveEchoGate {
             return when {
-                !usePendantMic && hasWiredHeadphones -> LiveEchoGate(
+                !usePendantMic && hasWiredHeadphones && !isCarAudio -> LiveEchoGate(
                     enabled = false,
                     echoTailMs = 0L,
                     minBargeInRms = 0f,
                     outputMultiplier = 1.0f,
                     requiredBargeInChunks = 1
                 )
-                hasBluetoothAudio -> LiveEchoGate(
+                hasBluetoothAudio || isCarAudio -> LiveEchoGate(
                     enabled = true,
                     echoTailMs = 950L,
                     minBargeInRms = 0.38f,

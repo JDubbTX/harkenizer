@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.AlertDialog
@@ -92,6 +93,7 @@ import com.harkenizer.app.data.DefaultCategories
 import com.harkenizer.app.data.SummaryStatus
 import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
+import com.harkenizer.app.integrations.ShareHelper
 import com.harkenizer.app.ui.theme.AmberAccent
 import com.harkenizer.app.ui.timeline.AssignSpeakerVoiceDialog
 import com.harkenizer.app.ui.timeline.ScriptTranscriptView
@@ -462,6 +464,29 @@ fun TimelineScreen(
                         onRequestDelete = { deletingItem = item },
                         onTagClick = { tag -> viewModel.updateSearchQuery(tag) },
                         onAssignSpeaker = { speakerLabel -> assigningSpeaker = item to speakerLabel },
+                        onShareSummary = {
+                            val formattedTime = SimpleDateFormat("MMM d, yyyy h:mm a", Locale.getDefault())
+                                .format(Date(item.timestampMs))
+                            val shareBody = ShareHelper.formatTranscriptSummaryForShare(item, formattedTime)
+                            val ok = ShareHelper.shareText(
+                                context = context,
+                                subject = item.title?.trim()?.takeIf { it.isNotEmpty() } ?: "Recording Summary",
+                                text = shareBody
+                            )
+                            if (!ok) {
+                                Toast.makeText(context, "Unable to share summary", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onShareAudio = { path ->
+                            val ok = ShareHelper.shareAudioFile(
+                                context = context,
+                                audioFilePath = path,
+                                title = item.title
+                            )
+                            if (!ok) {
+                                Toast.makeText(context, "Unable to share audio recording", Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         onCopy = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             val clipText = buildString {
@@ -586,6 +611,8 @@ private fun TranscriptSummaryCard(
     onRequestDelete: () -> Unit,
     onTagClick: (String) -> Unit,
     onAssignSpeaker: (String) -> Unit,
+    onShareSummary: () -> Unit,
+    onShareAudio: (String) -> Unit,
     onCopy: () -> Unit
 ) {
     var showRawTranscript by remember { mutableStateOf(item.summary.isNullOrBlank()) }
@@ -606,7 +633,7 @@ private fun TranscriptSummaryCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            // Top Meta + Action Icons (Star, Edit Category/Tags, Copy, Delete)
+            // Top Meta + Action Icons (Star, Edit Category/Tags, Copy, Share, Delete)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -670,7 +697,9 @@ private fun TranscriptSummaryCard(
                     Text(
                         text = if (item.durationSeconds > 0) "$timeStr \u2022 ${item.durationSeconds}s" else timeStr,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -695,6 +724,14 @@ private fun TranscriptSummaryCard(
                         Icon(
                             Icons.Rounded.ContentCopy,
                             contentDescription = "Copy",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = onShareSummary, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Rounded.Share,
+                            contentDescription = "Share summary",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(18.dp)
                         )
@@ -855,6 +892,18 @@ private fun TranscriptSummaryCard(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                    }
+
+                    IconButton(
+                        onClick = { onShareAudio(item.audioFilePath) },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "Share audio recording",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
             }

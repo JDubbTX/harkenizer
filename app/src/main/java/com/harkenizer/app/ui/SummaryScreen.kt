@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -49,11 +50,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harkenizer.app.data.DigestEntity
 import com.harkenizer.app.data.DigestPeriodType
 import com.harkenizer.app.integrations.DeviceActionIntents
+import com.harkenizer.app.integrations.ShareHelper
 
 private enum class DigestFilter(val label: String) {
     ALL("All"),
@@ -348,6 +351,7 @@ private fun DigestCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -363,7 +367,9 @@ private fun DigestCard(
                     Text(
                         text = "${digest.periodLabel} • ${digest.recordingCount} rec",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -390,6 +396,25 @@ private fun DigestCard(
                             imageVector = Icons.Rounded.Email,
                             contentDescription = "Email summary",
                             tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            val shareText = ShareHelper.formatDigestSummaryForShare(digest)
+                            val ok = ShareHelper.shareText(
+                                context = context,
+                                subject = "${digest.title} (${digest.periodLabel})",
+                                text = shareText
+                            )
+                            if (!ok) Toast.makeText(context, "Unable to share summary", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "Share summary",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(18.dp)
                         )
                     }

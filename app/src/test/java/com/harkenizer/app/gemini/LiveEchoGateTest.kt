@@ -61,4 +61,19 @@ class LiveEchoGateTest {
         gate.recordPlaybackChunk(durationMs = 400L, rms = 0.30f, nowMs = 1000L)
         assertEquals(LiveEchoGate.GateDecision.PASS, gate.evaluateInput(0.08f, 1050L))
     }
+
+    @Test
+    fun carAudioEnablesAggressiveEchoGateEvenWithoutBluetooth() {
+        val gate = LiveEchoGate.forRoute(
+            usePendantMic = false,
+            hasWiredHeadphones = true,
+            hasBluetoothAudio = false,
+            isCarAudio = true
+        )
+        assertTrue(gate.enabled)
+        assertEquals(950L, gate.echoTailMs)
+        gate.recordPlaybackChunk(durationMs = 300L, rms = 0.25f, nowMs = 1000L)
+        assertEquals(LiveEchoGate.GateDecision.SUPPRESS, gate.evaluateInput(0.25f, 1100L))
+        assertEquals(LiveEchoGate.GateDecision.PASS, gate.evaluateInput(0.15f, 2300L))
+    }
 }

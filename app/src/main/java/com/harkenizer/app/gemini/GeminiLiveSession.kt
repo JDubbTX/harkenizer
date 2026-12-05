@@ -467,6 +467,22 @@ class GeminiLiveSession(private val context: Context) {
                                 deferred.await()
                             }
                         }
+                        if (!setupComplete || !isActive() || !usePhoneMic) return@launch
+
+                        val plan = activeRoutePlan
+                        if (plan?.strategy == LiveRouteStrategy.BLUETOOTH_COMMUNICATION) {
+                            if (isBluetoothCommunicationRouteActive()) {
+                                Log.i(TAG, "Confirmed active Bluetooth communication route")
+                                ensureActiveTrackRoutedToBluetooth()
+                            } else if (lastPreferCarAudio || hasBluetoothA2dpOutput()) {
+                                Log.w(
+                                    TAG,
+                                    "Bluetooth communication route did not activate within ${COMM_ROUTE_WAIT_TIMEOUT_MS}ms; falling back to media audio"
+                                )
+                                fallbackToCarMediaRoute()
+                            }
+                        }
+
                         if (setupComplete && isActive() && usePhoneMic) {
                             startPhoneMicCapture()
                         }
@@ -628,6 +644,9 @@ class GeminiLiveSession(private val context: Context) {
     ): LiveAudioRoutePlan {
         var resolvedPlan = initialPlan
 
+        // Request AudioFocus FIRST so Android 15/16 AudioService grants communication mode/device ownership.
+        requestLiveAudioFocus(resolvedPlan)
+
         if (resolvedPlan.useCommunicationMode) {
             try {
                 if (previousAudioMode == null) {
@@ -639,36 +658,33 @@ class GeminiLiveSession(private val context: Context) {
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val commId = resolvedPlan.communicationDeviceId
-                if (commId != null) {
-                    val target = runCatching {
-                        audioManager.availableCommunicationDevices.firstOrNull { it.id == commId }
-                    }.getOrNull()
-                    if (target != null) {
-                        val ready = CompletableDeferred<Boolean>()
-                        commRouteReadyDeferred = ready
-                        registerCommDeviceListenerApi31(target, ready)
-                        val ok = runCatching { audioManager.setCommunicationDevice(target) }
-                            .onFailure { Log.w(TAG, "setCommunicationDevice failed: ${it.message}") }
-                            .getOrDefault(false)
-                        commDeviceSet = ok
-                        if (ok) {
-                            val currentComm = runCatching { audioManager.communicationDevice }.getOrNull()
-                            if (currentComm != null && (currentComm.id == target.id || currentComm.type == target.type)) {
-                                ready.complete(true)
-                            }
-                        } else {
-                            unregisterCommDeviceListenerApi31()
-                            commRouteReadyDeferred = null
-                            if (preferCarAudio && resolvedPlan.strategy == LiveRouteStrategy.BLUETOOTH_COMMUNICATION) {
-                                restoreAudioModeAndSpeakerphone()
-                                resolvedPlan = LiveAudioRoutePlanner.buildCarMediaFallbackPlan(inputDevices)
-                            }
+                val target = findLiveCommunicationDeviceApi31(resolvedPlan)
+                if (target != null) {
+                    val ready = CompletableDeferred<Boolean>()
+                    commRouteReadyDeferred = ready
+                    registerCommDeviceListenerApi31(target, ready)
+                    val ok = runCatching { audioManager.setCommunicationDevice(target) }
+                        .onFailure { Log.w(TAG, "setCommunicationDevice failed: ${it.message}") }
+                        .getOrDefault(false)
+                    commDeviceSet = ok
+                    if (ok) {
+                        val currentComm = runCatching { audioManager.communicationDevice }.getOrNull()
+                        if (currentComm != null && (currentComm.id == target.id || currentComm.type == target.type)) {
+                            ready.complete(true)
                         }
-                    } else if (preferCarAudio && resolvedPlan.strategy == LiveRouteStrategy.BLUETOOTH_COMMUNICATION) {
-                        restoreAudioModeAndSpeakerphone()
-                        resolvedPlan = LiveAudioRoutePlanner.buildCarMediaFallbackPlan(inputDevices)
+                    } else {
+                        unregisterCommDeviceListenerApi31()
+                        commRouteReadyDeferred = null
+                        if (resolvedPlan.strategy == LiveRouteStrategy.BLUETOOTH_COMMUNICATION &&
+                            (preferCarAudio || hasBluetoothA2dpOutput())
+                        ) {
+                            resolvedPlan = downgradeToCarMediaPlan(preferCarAudio, inputDevices)
+                        }
                     }
+                } else if (resolvedPlan.strategy == LiveRouteStrategy.BLUETOOTH_COMMUNICATION &&
+                    (preferCarAudio || hasBluetoothA2dpOutput())
+                ) {
+                    resolvedPlan = downgradeToCarMediaPlan(preferCarAudio, inputDevices)
                 }
             } else {
                 if (resolvedPlan.needsLegacyBluetoothSco) {
@@ -686,9 +702,10 @@ class GeminiLiveSession(private val context: Context) {
                     if (!scoRequested) {
                         unregisterLegacyScoReceiver()
                         commRouteReadyDeferred = null
-                        if (preferCarAudio && resolvedPlan.strategy == LiveRouteStrategy.BLUETOOTH_COMMUNICATION) {
-                            restoreAudioModeAndSpeakerphone()
-                            resolvedPlan = LiveAudioRoutePlanner.buildCarMediaFallbackPlan(inputDevices)
+                        if (resolvedPlan.strategy == LiveRouteStrategy.BLUETOOTH_COMMUNICATION &&
+                            (preferCarAudio || hasBluetoothA2dpOutput())
+                        ) {
+                            resolvedPlan = downgradeToCarMediaPlan(preferCarAudio, inputDevices)
                         }
                     } else if (audioManager.isBluetoothScoOn) {
                         ready.complete(true)
@@ -707,9 +724,149 @@ class GeminiLiveSession(private val context: Context) {
         activeRoutePlan = resolvedPlan
         usePhoneMic = !resolvedPlan.usePendantMic
         _activeAudioRoute.value = resolvedPlan.routeLabel
-
-        requestLiveAudioFocus(resolvedPlan)
         return resolvedPlan
+    }
+
+    private fun downgradeToCarMediaPlan(
+        preferCarAudio: Boolean,
+        inputDevices: List<AudioDeviceSnapshot>
+    ): LiveAudioRoutePlan {
+        abandonAudioFocus()
+        restoreAudioModeAndSpeakerphone()
+        val label = if (preferCarAudio) "Car Media Audio" else "Bluetooth Media Audio"
+        val fallback = LiveAudioRoutePlanner.buildCarMediaFallbackPlan(inputDevices, routeLabel = label)
+        requestLiveAudioFocus(fallback)
+        return fallback
+    }
+
+    private fun findLiveCommunicationDeviceApi31(plan: LiveAudioRoutePlan): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        val available = runCatching { audioManager.availableCommunicationDevices }.getOrDefault(emptyList())
+        plan.communicationDeviceId?.let { id ->
+            available.firstOrNull { it.id == id }?.let { return it }
+        }
+        val preferredTypes = when (plan.strategy) {
+            LiveRouteStrategy.BLUETOOTH_COMMUNICATION -> intArrayOf(
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BLE_HEADSET
+            )
+            LiveRouteStrategy.WIRED_COMMUNICATION -> intArrayOf(
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+            )
+            LiveRouteStrategy.PHONE_SPEAKER_COMMUNICATION -> intArrayOf(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            )
+            else -> intArrayOf()
+        }
+        for (type in preferredTypes) {
+            available.firstOrNull { it.type == type }?.let { return it }
+        }
+        return null
+    }
+
+    private fun isBluetoothCommunicationRouteActive(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val activeType = runCatching { audioManager.communicationDevice?.type }.getOrNull()
+            activeType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                activeType == AudioDeviceInfo.TYPE_BLE_HEADSET
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { audioManager.isBluetoothScoOn }.getOrDefault(false)
+        }
+    }
+
+    private fun hasBluetoothA2dpOutput(): Boolean {
+        return runCatching {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun ensureActiveTrackRoutedToBluetooth() {
+        val btOut = runCatching {
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+                ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    }
+                } else {
+                    null
+                }
+        }.getOrNull() ?: return
+
+        synchronized(audioTrackLock) {
+            val track = audioTrack ?: return
+            val currentType = runCatching { track.routedDevice?.type }.getOrNull()
+            if (currentType != AudioDeviceInfo.TYPE_BLUETOOTH_SCO &&
+                currentType != AudioDeviceInfo.TYPE_BLE_HEADSET
+            ) {
+                val ok = runCatching { track.setPreferredDevice(btOut) }.getOrDefault(false)
+                Log.i(TAG, "Re-applied AudioTrack preferred BT output '${btOut.productName}' applied=$ok")
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun fallbackToCarMediaRoute() {
+        unregisterCommDeviceListenerApi31()
+        unregisterLegacyScoReceiver()
+        commRouteReadyDeferred = null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && commDeviceSet) {
+            runCatching { audioManager.clearCommunicationDevice() }
+                .onFailure { Log.w(TAG, "clearCommunicationDevice failed during fallback: ${it.message}") }
+            commDeviceSet = false
+        }
+        if (legacyScoStarted) {
+            runCatching {
+                audioManager.stopBluetoothSco()
+                audioManager.isBluetoothScoOn = false
+            }.onFailure { Log.w(TAG, "stopBluetoothSco failed during fallback: ${it.message}") }
+            legacyScoStarted = false
+        }
+
+        restoreAudioModeAndSpeakerphone()
+        abandonAudioFocus()
+
+        val currentInputs = runCatching {
+            audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).map { it.toSnapshot() }
+        }.getOrDefault(emptyList())
+        val label = if (lastPreferCarAudio) "Car Media Audio" else "Bluetooth Media Audio"
+        val fallbackPlan = LiveAudioRoutePlanner.buildCarMediaFallbackPlan(currentInputs, routeLabel = label)
+        activeRoutePlan = fallbackPlan
+        usePhoneMic = !fallbackPlan.usePendantMic
+        _activeAudioRoute.value = fallbackPlan.routeLabel
+
+        requestLiveAudioFocus(fallbackPlan)
+
+        val newTrack = createAudioTrack(fallbackPlan)
+        synchronized(audioTrackLock) {
+            val oldTrack = audioTrack
+            audioTrack = newTrack
+            try {
+                oldTrack?.pause()
+                oldTrack?.flush()
+                oldTrack?.stop()
+                oldTrack?.release()
+            } catch (_: Exception) {
+            }
+        }
+        Log.i(TAG, "Switched active playback to ${fallbackPlan.routeLabel} (USAGE_MEDIA)")
+    }
+
+    private fun abandonAudioFocus() {
+        val focusReq = activeFocusRequest
+        activeFocusRequest = null
+        if (focusReq != null) {
+            runCatching { audioManager.abandonAudioFocusRequest(focusReq) }
+        }
     }
 
     private fun requestLiveAudioFocus(plan: LiveAudioRoutePlan) {
@@ -826,7 +983,7 @@ class GeminiLiveSession(private val context: Context) {
         runCatching { context.unregisterReceiver(receiver) }
     }
 
-    private fun initAudioPlayback(plan: LiveAudioRoutePlan) {
+    private fun createAudioTrack(plan: LiveAudioRoutePlan): AudioTrack {
         val minBuf = AudioTrack.getMinBufferSize(
             OUTPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -874,11 +1031,16 @@ class GeminiLiveSession(private val context: Context) {
             }
         }
 
+        track.play()
+        val routed = runCatching { track.routedDevice }.getOrNull()
+        Log.i(TAG, "AudioTrack started (usage=$usage); routedDevice=${routed?.productName} (type=${routed?.type})")
+        return track
+    }
+
+    private fun initAudioPlayback(plan: LiveAudioRoutePlan) {
+        val track = createAudioTrack(plan)
         synchronized(audioTrackLock) {
-            track.play()
             audioTrack = track
-            val routed = runCatching { track.routedDevice }.getOrNull()
-            Log.i(TAG, "AudioTrack started; routedDevice=${routed?.productName} (type=${routed?.type})")
         }
 
         val channel = Channel<ByteArray>(capacity = 256)
@@ -1058,12 +1220,7 @@ class GeminiLiveSession(private val context: Context) {
         }
 
         restoreAudioModeAndSpeakerphone()
-
-        val focusReq = activeFocusRequest
-        activeFocusRequest = null
-        if (focusReq != null) {
-            runCatching { audioManager.abandonAudioFocusRequest(focusReq) }
-        }
+        abandonAudioFocus()
 
         activeRoutePlan = null
         _activeAudioRoute.value = null

@@ -56,8 +56,9 @@ object LiveAudioRoutePlanner {
         outputDevices: List<AudioDeviceSnapshot>,
         inputDevices: List<AudioDeviceSnapshot>
     ): LiveAudioRoutePlan {
-        val commCandidates = communicationDevices.ifEmpty {
-            outputDevices.filter { isCommunicationCapableOutput(it.type) }
+        val representedCommTypes = communicationDevices.mapTo(mutableSetOf()) { it.type }
+        val commCandidates = communicationDevices + outputDevices.filter {
+            isCommunicationCapableOutput(it.type) && it.type !in representedCommTypes
         }
 
         // Rule 1: Car Mode (Android Auto) — never use pendant mic; route both input and output to car audio.
@@ -208,7 +209,10 @@ object LiveAudioRoutePlanner {
      * communication link is available (e.g. USB-only Android Auto / Desktop Head Unit) or when
      * activating a communication device fails in car mode.
      */
-    fun buildCarMediaFallbackPlan(inputDevices: List<AudioDeviceSnapshot>): LiveAudioRoutePlan {
+    fun buildCarMediaFallbackPlan(
+        inputDevices: List<AudioDeviceSnapshot>,
+        routeLabel: String = "Car Media Audio"
+    ): LiveAudioRoutePlan {
         val externalInput = findBestCarMediaExternalInput(inputDevices)
         return LiveAudioRoutePlan(
             strategy = LiveRouteStrategy.CAR_MEDIA_FALLBACK,
@@ -223,7 +227,7 @@ object LiveAudioRoutePlanner {
             useLegacySpeakerphone = false,
             useCarEchoProfile = true,
             disableEchoGate = false,
-            routeLabel = "Car Media Audio"
+            routeLabel = routeLabel
         )
     }
 

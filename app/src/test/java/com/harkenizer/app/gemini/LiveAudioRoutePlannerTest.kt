@@ -294,4 +294,66 @@ class LiveAudioRoutePlannerTest {
         assertEquals(20, plan.preferredOutputDeviceId)
         assertEquals(30, plan.preferredInputDeviceId)
     }
+
+    @Test
+    fun carModeFindsBluetoothScoFromOutputDevicesWhenNotYetInCommunicationDevices() {
+        val earpiece = AudioDeviceSnapshot(
+            id = 2,
+            type = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            name = "Earpiece"
+        )
+        val speaker = AudioDeviceSnapshot(
+            id = 3,
+            type = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            name = "Speaker"
+        )
+        val carScoOut = AudioDeviceSnapshot(
+            id = 201,
+            type = AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            name = "Car HandsFree",
+            address = "AA:BB:CC:DD:EE:09"
+        )
+        val carScoIn = AudioDeviceSnapshot(
+            id = 301,
+            type = AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            name = "Car HandsFree",
+            address = "AA:BB:CC:DD:EE:09"
+        )
+
+        val plan = LiveAudioRoutePlanner.plan(
+            preferCarAudio = true,
+            requestedPendantMic = true,
+            communicationDevices = listOf(earpiece, speaker),
+            outputDevices = listOf(earpiece, speaker, carScoOut),
+            inputDevices = listOf(carScoIn)
+        )
+
+        assertEquals(LiveRouteStrategy.BLUETOOTH_COMMUNICATION, plan.strategy)
+        assertFalse(plan.usePendantMic)
+        assertEquals(201, plan.communicationDeviceId)
+        assertEquals(201, plan.preferredOutputDeviceId)
+        assertEquals(301, plan.preferredInputDeviceId)
+        assertEquals("Car Audio (Car HandsFree)", plan.routeLabel)
+    }
+
+    @Test
+    fun carMediaFallbackSupportsCustomLabel() {
+        val usbMic = AudioDeviceSnapshot(
+            id = 405,
+            type = AudioDeviceInfo.TYPE_USB_DEVICE,
+            name = "USB Mic"
+        )
+
+        val plan = LiveAudioRoutePlanner.buildCarMediaFallbackPlan(
+            inputDevices = listOf(usbMic),
+            routeLabel = "Bluetooth Media Audio"
+        )
+
+        assertEquals(LiveRouteStrategy.CAR_MEDIA_FALLBACK, plan.strategy)
+        assertFalse(plan.useCommunicationMode)
+        assertFalse(plan.useVoiceCommunicationUsage)
+        assertFalse(plan.useVoiceCommunicationSource)
+        assertEquals(405, plan.preferredInputDeviceId)
+        assertEquals("Bluetooth Media Audio", plan.routeLabel)
+    }
 }

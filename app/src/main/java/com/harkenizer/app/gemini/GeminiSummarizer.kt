@@ -59,6 +59,12 @@ data class PeriodDigestResult(
     val outputTokens: Int = 0
 )
 
+data class BatchSummaryResponse(
+    val resultsById: Map<Long, SummaryResult>,
+    val inputTokens: Int = 0,
+    val outputTokens: Int = 0
+)
+
 class RetryableGeminiException(message: String) : IllegalStateException(message)
 
 class QuotaExceededGeminiException(message: String) : IllegalStateException(message)
@@ -113,7 +119,8 @@ class GeminiSummarizer {
         model: String,
         audioFilePath: String? = null,
         voiceProfiles: List<VoiceProfile> = emptyList(),
-        todoLevel: TodoGenerationLevel = TodoGenerationLevel.MEDIUM
+        todoLevel: TodoGenerationLevel = TodoGenerationLevel.MEDIUM,
+        includeAudio: Boolean = false
     ): Result<SummaryResult> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Gemini API key is not set"))
@@ -122,8 +129,12 @@ class GeminiSummarizer {
             return@withContext Result.failure(IllegalArgumentException("Transcript is empty"))
         }
 
-        val audioFile = audioFilePath?.let { File(it) }?.takeIf {
-            it.exists() && it.length() in 1024L..MAX_INLINE_AUDIO_BYTES
+        val audioFile = if (includeAudio) {
+            audioFilePath?.let { File(it) }?.takeIf {
+                it.exists() && it.length() in 1024L..MAX_INLINE_AUDIO_BYTES
+            }
+        } else {
+            null
         }
         val hasAudio = audioFile != null
 
@@ -303,54 +314,105 @@ class GeminiSummarizer {
         }
 
         val cleanModel = model.removePrefix("models/").ifBlank { "gemini-3.8-flash" }
-        val url =
-            "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
+        executeGenerateContent(payload, apiKey, cleanModel, "summarize").map { (text, inputTokens, outputTokens) ->
+            parseSummaryJson(text, todoLevel.maxRecordingTodos).copy(
+                inputTokens = inputTokens,
+                outputTokens = outputTokens
+            )
+        }
+    }
 
-        val request = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+    /**
+     * Summarizes multiple queued text transcripts in a single Gemini API request to drastically
+     * reduce per-request prompt overhead and credit burn.
+     */
+    suspend fun summarizeBatch(
+        entries: List<TranscriptEntity>,
+        apiKey: String,
+        model: String,
+        todoLevel: TodoGenerationLevel = TodoGenerationLevel.MEDIUM
+    ): Result<BatchSummaryResponse> = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Gemini API key is not set"))
+        }
+        val validEntries = entries.filter { it.transcript.isNotBlank() }.take(MAX_BATCH_ITEMS)
+        if (validEntries.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("No transcripts to summarize"))
+        }
 
-        try {
-            client.newCall(request).execute().use { response ->
-                val bodyStr = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val apiMsg = parseGeminiError(bodyStr) ?: "HTTP ${response.code}"
-                    Log.e(TAG, "Gemini summarize failed (${response.code}): $apiMsg")
-                    val ex = classifyApiError(response.code, apiMsg, cleanModel)
-                    return@withContext Result.failure(ex)
-                }
+        val categoryList = DefaultCategories.ALL.joinToString(", ")
+        val actionItemsRule = buildRecordingActionItemsRule(todoLevel)
+        val actionItemsField = if (todoLevel.isEnabled) {
+            "[\"Any specific task, reminder, or follow-up mentioned (empty array if none; at most ${todoLevel.maxRecordingTodos})\"]"
+        } else {
+            "[]"
+        }
 
-                val root = JSONObject(bodyStr)
-                val candidates = root.optJSONArray("candidates")
-                val text = candidates
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    ?.trim()
-                    .orEmpty()
-
-                if (text.isBlank()) {
-                    return@withContext Result.failure(IllegalStateException("Gemini returned an empty summary"))
-                }
-
-                val usageMeta = root.optJSONObject("usageMetadata")
-                val inputTokens = usageMeta?.optInt("promptTokenCount", 0) ?: 0
-                val outputTokens = usageMeta?.optInt("candidatesTokenCount", 0) ?: 0
-
-                Result.success(
-                    parseSummaryJson(text, todoLevel.maxRecordingTodos).copy(
-                        inputTokens = inputTokens,
-                        outputTokens = outputTokens
-                    )
-                )
+        val corpusBuilder = StringBuilder()
+        var includedCount = 0
+        for (item in validEntries) {
+            val block = buildString {
+                append("=== [Recording ID: ").append(item.id).append("] ===\n")
+                append(item.transcript.trim().take(6_000)).append("\n\n")
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Gemini summarize exception", e)
-            val isNetworkTransient = e is java.io.IOException
-            Result.failure(if (isNetworkTransient) RetryableGeminiException(e.message ?: "Network error") else e)
+            if (includedCount > 0 && corpusBuilder.length + block.length > MAX_BATCH_INPUT_CHARS) break
+            corpusBuilder.append(block)
+            includedCount++
+        }
+
+        val prompt = """
+            Analyze each recorded conversation below independently and return ONLY a valid JSON array with one object per Recording ID:
+            [
+              {
+                "id": 123,
+                "title": "Short 3-6 word title",
+                "summary": "Clear, concise 1-3 sentence summary of what was said",
+                "keyPoints": ["Concise key point 1", "Concise key point 2"],
+                "actionItems": $actionItemsField,
+                "category": "Pick the single best category from: $categoryList",
+                "tags": ["0 to 3 short lowercase tags"],
+                "isLowSubstance": false,
+                "formattedTranscript": "Speaker 1: Clean punctuated dialogue..."
+              }
+            ]
+
+            Rules:
+            - Return an entry for every Recording ID provided, preserving its exact numeric "id".
+            - Format "formattedTranscript" cleanly with speaker labels (e.g. "Speaker 1:", "Speaker 2:", or "You:"/"Gemini:") separated by \n.
+            $actionItemsRule
+            - Set "isLowSubstance" to true ONLY if that recording has little to no lasting value (noise, fragments, small talk with no useful info/decisions/tasks).
+
+            Recordings:
+            $corpusBuilder
+        """.trimIndent()
+
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("temperature", 0.2)
+                    put("responseMimeType", "application/json")
+                }
+            )
+        }
+
+        val cleanModel = model.removePrefix("models/").ifBlank { "gemini-3.8-flash" }
+        executeGenerateContent(payload, apiKey, cleanModel, "batch summarize").map { (text, inputTokens, outputTokens) ->
+            val parsedMap = parseBatchSummaryJson(text, todoLevel.maxRecordingTodos)
+            BatchSummaryResponse(
+                resultsById = parsedMap,
+                inputTokens = inputTokens,
+                outputTokens = outputTokens
+            )
         }
     }
 
@@ -451,6 +513,24 @@ class GeminiSummarizer {
         }
 
         val cleanModel = model.removePrefix("models/").ifBlank { "gemini-3.8-flash" }
+        executeGenerateContent(payload, apiKey, cleanModel, "period digest").map { (text, inputTokens, outputTokens) ->
+            parsePeriodDigestJson(
+                raw = text,
+                fallbackLabel = periodLabel,
+                maxTodoItems = todoLevel.maxDigestTodos(periodType)
+            ).copy(
+                inputTokens = inputTokens,
+                outputTokens = outputTokens
+            )
+        }
+    }
+
+    private fun executeGenerateContent(
+        payload: JSONObject,
+        apiKey: String,
+        cleanModel: String,
+        errorLabel: String
+    ): Result<Triple<String, Int, Int>> {
         val url =
             "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
         val request = Request.Builder()
@@ -458,13 +538,13 @@ class GeminiSummarizer {
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        try {
+        return try {
             client.newCall(request).execute().use { response ->
                 val bodyStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val apiMsg = parseGeminiError(bodyStr) ?: "HTTP ${response.code}"
-                    Log.e(TAG, "Gemini period digest failed (${response.code}): $apiMsg")
-                    return@withContext Result.failure(classifyApiError(response.code, apiMsg, cleanModel))
+                    Log.e(TAG, "Gemini $errorLabel failed (${response.code}): $apiMsg")
+                    return Result.failure(classifyApiError(response.code, apiMsg, cleanModel))
                 }
 
                 val root = JSONObject(bodyStr)
@@ -478,26 +558,16 @@ class GeminiSummarizer {
                     .orEmpty()
 
                 if (text.isBlank()) {
-                    return@withContext Result.failure(IllegalStateException("Gemini returned an empty digest"))
+                    return Result.failure(IllegalStateException("Gemini returned an empty response"))
                 }
 
                 val usageMeta = root.optJSONObject("usageMetadata")
                 val inputTokens = usageMeta?.optInt("promptTokenCount", 0) ?: 0
                 val outputTokens = usageMeta?.optInt("candidatesTokenCount", 0) ?: 0
-
-                Result.success(
-                    parsePeriodDigestJson(
-                        raw = text,
-                        fallbackLabel = periodLabel,
-                        maxTodoItems = todoLevel.maxDigestTodos(periodType)
-                    ).copy(
-                        inputTokens = inputTokens,
-                        outputTokens = outputTokens
-                    )
-                )
+                Result.success(Triple(text, inputTokens, outputTokens))
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Gemini period digest exception", e)
+            Log.e(TAG, "Gemini $errorLabel exception", e)
             val isNetworkTransient = e is java.io.IOException
             Result.failure(if (isNetworkTransient) RetryableGeminiException(e.message ?: "Network error") else e)
         }
@@ -626,6 +696,39 @@ class GeminiSummarizer {
         }
     }
 
+    internal fun parseBatchSummaryJson(
+        raw: String,
+        maxActionItems: Int = TodoGenerationLevel.MEDIUM.maxRecordingTodos
+    ): Map<Long, SummaryResult> {
+        val cleaned = raw
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val array = try {
+            if (cleaned.startsWith("{")) {
+                val root = JSONObject(cleaned)
+                root.optJSONArray("items")
+                    ?: root.optJSONArray("summaries")
+                    ?: root.optJSONArray("recordings")
+                    ?: JSONArray()
+            } else {
+                JSONArray(cleaned)
+            }
+        } catch (_: Exception) {
+            return emptyMap()
+        }
+
+        val out = LinkedHashMap<Long, SummaryResult>()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val id = obj.optLong("id", -1L)
+            if (id <= 0L) continue
+            out[id] = parseSummaryJsonObject(obj, maxActionItems)
+        }
+        return out
+    }
+
     internal fun parseSummaryJson(
         raw: String,
         maxActionItems: Int = TodoGenerationLevel.MEDIUM.maxRecordingTodos
@@ -637,42 +740,7 @@ class GeminiSummarizer {
             .trim()
 
         return try {
-            val obj = JSONObject(cleaned)
-            val title = obj.optString("title").ifBlank { "Captured Note" }
-            val summary = obj.optString("summary").ifBlank { cleaned }
-            val keyPoints = jsonArrayToList(obj.optJSONArray("keyPoints"))
-            val actionItems = if (maxActionItems <= 0) {
-                emptyList()
-            } else {
-                jsonArrayToList(obj.optJSONArray("actionItems")).take(maxActionItems)
-            }
-            val category = obj.optString("category").trim().ifBlank { "Other" }
-            val tags = jsonArrayToList(obj.optJSONArray("tags"))
-                .map { it.lowercase().removePrefix("#").trim() }
-                .filter { it.isNotEmpty() }
-                .distinct()
-                .take(5)
-            val isLowSubstance = obj.optBoolean("isLowSubstance", false)
-            val formattedTranscript = obj.optString("formattedTranscript")
-                .trim()
-                .takeIf { it.isNotBlank() }
-            val speakerSegments = obj.optJSONArray("speakerSegments")?.let { arr ->
-                (0 until arr.length()).mapNotNull { idx ->
-                    arr.optJSONObject(idx)?.let { SpeakerSegment.fromJson(it) }
-                }
-            }.orEmpty()
-
-            SummaryResult(
-                title = title,
-                summary = summary,
-                keyPoints = keyPoints,
-                actionItems = actionItems,
-                category = category,
-                tags = tags,
-                isLowSubstance = isLowSubstance,
-                formattedTranscript = formattedTranscript,
-                speakerSegments = speakerSegments
-            )
+            parseSummaryJsonObject(JSONObject(cleaned), maxActionItems)
         } catch (_: Exception) {
             SummaryResult(
                 title = "Captured Note",
@@ -681,6 +749,47 @@ class GeminiSummarizer {
                 actionItems = emptyList()
             )
         }
+    }
+
+    private fun parseSummaryJsonObject(
+        obj: JSONObject,
+        maxActionItems: Int
+    ): SummaryResult {
+        val title = obj.optString("title").ifBlank { "Captured Note" }
+        val summary = obj.optString("summary").ifBlank { "" }
+        val keyPoints = jsonArrayToList(obj.optJSONArray("keyPoints"))
+        val actionItems = if (maxActionItems <= 0) {
+            emptyList()
+        } else {
+            jsonArrayToList(obj.optJSONArray("actionItems")).take(maxActionItems)
+        }
+        val category = obj.optString("category").trim().ifBlank { "Other" }
+        val tags = jsonArrayToList(obj.optJSONArray("tags"))
+            .map { it.lowercase().removePrefix("#").trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(5)
+        val isLowSubstance = obj.optBoolean("isLowSubstance", false)
+        val formattedTranscript = obj.optString("formattedTranscript")
+            .trim()
+            .takeIf { it.isNotBlank() }
+        val speakerSegments = obj.optJSONArray("speakerSegments")?.let { arr ->
+            (0 until arr.length()).mapNotNull { idx ->
+                arr.optJSONObject(idx)?.let { SpeakerSegment.fromJson(it) }
+            }
+        }.orEmpty()
+
+        return SummaryResult(
+            title = title,
+            summary = summary,
+            keyPoints = keyPoints,
+            actionItems = actionItems,
+            category = category,
+            tags = tags,
+            isLowSubstance = isLowSubstance,
+            formattedTranscript = formattedTranscript,
+            speakerSegments = speakerSegments
+        )
     }
 
     private fun jsonArrayToList(arr: JSONArray?): List<String> {
@@ -705,6 +814,8 @@ class GeminiSummarizer {
         private const val MAX_TOTAL_PROFILE_AUDIO_BYTES = 3L * 1024L * 1024L
         private const val MAX_VOICE_PROFILES = 12
         private const val MAX_DIGEST_INPUT_CHARS = 36_000
+        private const val MAX_BATCH_INPUT_CHARS = 28_000
+        private const val MAX_BATCH_ITEMS = 8
 
         private val LIMIT_REGEX = Regex("""limit:\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val RETRY_HOURS_REGEX = Regex("""retry in\s+(\d+)h(?:(\d+)m)?""", RegexOption.IGNORE_CASE)

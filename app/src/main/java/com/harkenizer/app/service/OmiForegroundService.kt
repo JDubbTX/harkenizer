@@ -25,14 +25,19 @@ import com.harkenizer.app.auto.HarkenizerAutoService
 import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.ble.OmiButtonEvent
 import com.harkenizer.app.data.DigestPeriodHelper
+import com.harkenizer.app.data.AutoSummarySchedule
+import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.SummaryStatus
 import com.harkenizer.app.data.TodoItemEntity
 import com.harkenizer.app.data.TodoSourceType
 import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.gemini.LiveSessionState
+import com.harkenizer.app.gemini.NanoStatus
 import com.harkenizer.app.gemini.RecordingMemoryTools
 import com.harkenizer.app.gemini.RetryableGeminiException
+import com.harkenizer.app.gemini.SummaryResult
+import com.harkenizer.app.stt.ConversationFilterConfig
 import com.harkenizer.app.integrations.DeviceIntegrationTools
 import com.harkenizer.app.integrations.DirectCloudTools
 import com.harkenizer.app.mcp.McpGeminiBridge
@@ -68,6 +73,7 @@ class OmiForegroundService : Service() {
     @Volatile
     private var resumePhoneMicAfterLive: Boolean = false
     private val inFlightSummaryIds = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
+    private val batchRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
     override fun onCreate() {
         super.onCreate()
@@ -79,6 +85,7 @@ class OmiForegroundService : Service() {
         wirePipelines()
         autoInitializeComponents()
         startPeriodicCleanupLoop()
+        startBatchSummarySchedulerLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -94,12 +101,27 @@ class OmiForegroundService : Service() {
                 togglePauseListeningInternal()
             }
             ACTION_FINALIZE_NOW -> {
-                app.transcriber.finalizeNow()
+                app.transcriber.finalizeNow(forceSave = true)
             }
             ACTION_RETRY_SUMMARY -> {
                 val id = intent.getLongExtra(EXTRA_TRANSCRIPT_ID, -1L)
                 if (id > 0L) {
-                    serviceScope.launch { summarizeTranscriptById(id) }
+                    serviceScope.launch { summarizeTranscriptById(id, forceCloudAudio = false) }
+                }
+            }
+            ACTION_RUN_SUMMARY_BATCH -> {
+                serviceScope.launch { runQueuedSummaryBatch(force = true) }
+            }
+            ACTION_RETRANSCRIBE_CLOUD -> {
+                val id = intent.getLongExtra(EXTRA_TRANSCRIPT_ID, -1L)
+                if (id > 0L) {
+                    serviceScope.launch { summarizeTranscriptById(id, forceCloudAudio = true) }
+                }
+            }
+            ACTION_RETRANSCRIBE_NANO -> {
+                val id = intent.getLongExtra(EXTRA_TRANSCRIPT_ID, -1L)
+                if (id > 0L) {
+                    serviceScope.launch { retranscribeAndSummarizeWithNano(id) }
                 }
             }
             ACTION_CONNECT_DEVICE -> {
@@ -134,8 +156,18 @@ class OmiForegroundService : Service() {
 
     private fun autoInitializeComponents() {
         serviceScope.launch {
+            app.nanoEngine.refreshAvailability()
+        }
+        serviceScope.launch {
             val settings = app.settingsRepository.getSettings()
             app.transcriber.setSilenceTimeoutSeconds(settings.silenceTimeoutSeconds)
+            app.transcriber.setConversationFilterConfig(
+                ConversationFilterConfig(
+                    enabled = settings.onlyCaptureRealConversations,
+                    minWords = settings.minConversationWords,
+                    minActiveSpeechSeconds = settings.minConversationSeconds
+                )
+            )
             app.bleManager.setAutoReconnect(settings.autoReconnect)
 
             // Initialize Sherpa-ONNX immediately if model is already downloaded
@@ -163,6 +195,13 @@ class OmiForegroundService : Service() {
         serviceScope.launch {
             app.settingsRepository.settingsFlow.collect { settings ->
                 app.transcriber.setSilenceTimeoutSeconds(settings.silenceTimeoutSeconds)
+                app.transcriber.setConversationFilterConfig(
+                    ConversationFilterConfig(
+                        enabled = settings.onlyCaptureRealConversations,
+                        minWords = settings.minConversationWords,
+                        minActiveSpeechSeconds = settings.minConversationSeconds
+                    )
+                )
                 app.bleManager.setAutoReconnect(settings.autoReconnect)
             }
         }
@@ -178,14 +217,14 @@ class OmiForegroundService : Service() {
             }
         }
 
-        // 3. Auto-save every finalized transcript & immediately summarize with Gemini
+        // 3. Save every real-conversation transcript locally as QUEUED for the batch summary schedule
         serviceScope.launch {
             app.transcriber.completedTranscripts.collect { completed ->
-                val id = app.database.transcriptDao().insert(
+                app.database.transcriptDao().insert(
                     TranscriptEntity(
                         transcript = completed.text,
                         durationSeconds = completed.durationSeconds,
-                        summaryStatus = SummaryStatus.PENDING,
+                        summaryStatus = SummaryStatus.QUEUED,
                         source = if (app.bleManager.isUsingPhoneMic.value) {
                             TranscriptSource.PHONE_MIC
                         } else {
@@ -194,7 +233,6 @@ class OmiForegroundService : Service() {
                         audioFilePath = completed.audioFilePath
                     )
                 )
-                summarizeTranscriptById(id)
             }
         }
 
@@ -319,16 +357,15 @@ class OmiForegroundService : Service() {
                 outputSeconds = stopResult.outputAudioSeconds
             )
 
-            // Save & summarize the 2-way Gemini voice conversation in the Timeline too
+            // Save the 2-way Gemini voice conversation as QUEUED for the user's summary batch
             if (stopResult.transcript.isNotBlank()) {
-                val id = app.database.transcriptDao().insert(
+                app.database.transcriptDao().insert(
                     TranscriptEntity(
                         transcript = stopResult.transcript,
-                        summaryStatus = SummaryStatus.PENDING,
+                        summaryStatus = SummaryStatus.QUEUED,
                         source = TranscriptSource.GEMINI_LIVE
                     )
                 )
-                summarizeTranscriptById(id)
             }
             if (resumePhoneMicAfterLive) {
                 resumePhoneMicAfterLive = false
@@ -466,22 +503,60 @@ class OmiForegroundService : Service() {
                         memoryTools.executeTool(name, args)
                     }
                 }
+            },
+            onIdleTimeout = {
+                serviceScope.launch {
+                    if (app.liveSession.isActive()) {
+                        toggleGeminiLiveSession()
+                    }
+                }
             }
         )
     }
 
-    private suspend fun summarizeTranscriptById(id: Long) {
+    private suspend fun summarizeTranscriptById(id: Long, forceCloudAudio: Boolean = false) {
         if (!inFlightSummaryIds.add(id)) return
         try {
             val dao = app.database.transcriptDao()
             val entry = dao.getById(id) ?: return
             val settings = app.settingsRepository.getSettings()
+            if (app.nanoEngine.promptStatus.value is NanoStatus.Checking) {
+                app.nanoEngine.refreshAvailability()
+            }
+
+            val effectiveMode = if (forceCloudAudio) {
+                ProcessingMode.FULL_AUDIO_CLOUD
+            } else {
+                ProcessingMode.resolveEffectiveMode(settings.processingMode, app.nanoEngine.isNanoSupported)
+            }
+
+            if (effectiveMode == ProcessingMode.ON_DEVICE_NANO) {
+                dao.updateStatus(id, SummaryStatus.SUMMARIZING, null)
+                val nanoRes = app.nanoEngine.summarizeTranscript(entry.transcript, settings.todoGenerationLevel)
+                val nanoSummary = nanoRes.getOrNull()
+                if (nanoSummary != null) {
+                    applySummaryResultToDatabase(id, nanoSummary, settings)
+                    return
+                }
+                val nanoErr = nanoRes.exceptionOrNull()
+                if (settings.processingMode == ProcessingMode.AUTO && settings.geminiApiKey.isNotBlank()) {
+                    Log.w(TAG, "Gemini Nano failed for #$id (${nanoErr?.message}); falling back to Low-Cost Cloud")
+                } else {
+                    dao.updateStatus(
+                        id,
+                        SummaryStatus.ERROR,
+                        nanoErr?.message ?: "Gemini Nano summarization failed"
+                    )
+                    return
+                }
+            }
 
             if (settings.geminiApiKey.isBlank()) {
                 dao.updateStatus(id, SummaryStatus.NO_API_KEY, "Add Gemini API key in Settings")
                 return
             }
 
+            val includeAudio = effectiveMode == ProcessingMode.FULL_AUDIO_CLOUD
             val backoffSeconds = intArrayOf(5, 15, 30, 60)
             val maxAttempts = backoffSeconds.size + 1 // 5 total attempts
 
@@ -496,14 +571,15 @@ class OmiForegroundService : Service() {
                     )
                 }
 
-                val voiceProfiles = app.voiceProfileRepository.getProfiles()
+                val voiceProfiles = if (includeAudio) app.voiceProfileRepository.getProfiles() else emptyList()
                 val result = app.summarizer.summarize(
                     transcript = entry.transcript,
                     apiKey = settings.geminiApiKey,
                     model = settings.summaryModel,
                     audioFilePath = entry.audioFilePath,
                     voiceProfiles = voiceProfiles,
-                    todoLevel = settings.todoGenerationLevel
+                    todoLevel = settings.todoGenerationLevel,
+                    includeAudio = includeAudio
                 )
 
                 val summary = result.getOrNull()
@@ -513,60 +589,7 @@ class OmiForegroundService : Service() {
                         inputTokens = summary.inputTokens,
                         outputTokens = summary.outputTokens
                     )
-                    // Preserve user's manually assigned category if they already changed it from Uncategorized
-                    val latest = dao.getById(id) ?: entry
-                    val finalCategory = if (latest.category != "Uncategorized" && latest.category.isNotBlank()) {
-                        latest.category
-                    } else {
-                        summary.category
-                    }
-                    val finalTagsJson = if (!latest.tagsJson.isNullOrBlank() && latest.tags().isNotEmpty()) {
-                        latest.tagsJson
-                    } else {
-                        summary.tagsJson()
-                    }
-                    val finalTranscript = summary.formattedTranscript?.takeIf { it.isNotBlank() } ?: latest.transcript
-                    dao.updateSummary(
-                        id = id,
-                        transcript = finalTranscript,
-                        title = summary.title,
-                        summary = summary.summary,
-                        keyPointsJson = summary.keyPointsJson(),
-                        actionItemsJson = summary.actionItemsJson(),
-                        category = finalCategory,
-                        tagsJson = finalTagsJson,
-                        isLowSubstance = summary.isLowSubstance,
-                        speakerSegmentsJson = summary.speakerSegmentsJson() ?: latest.speakerSegmentsJson,
-                        status = SummaryStatus.DONE,
-                        errorMessage = null
-                    )
-                    if (settings.todoGenerationLevel.isEnabled &&
-                        latest.source != TranscriptSource.GEMINI_LIVE &&
-                        !summary.isLowSubstance &&
-                        summary.actionItems.isNotEmpty()
-                    ) {
-                        val recordingLabel = summary.title.ifBlank { "Recording #$id" }
-                        val todoDao = app.database.todoDao()
-                        val existingTexts = todoDao.getAllNow()
-                            .map { it.text }
-                            .toMutableList()
-                        for (rawAction in summary.actionItems.take(settings.todoGenerationLevel.maxRecordingTodos)) {
-                            val clean = rawAction.trim()
-                            if (clean.isBlank()) continue
-                            if (!DigestPeriodHelper.isDuplicateTodo(clean, existingTexts)) {
-                                todoDao.insert(
-                                    TodoItemEntity(
-                                        text = clean,
-                                        sourceType = TodoSourceType.RECORDING,
-                                        sourceLabel = recordingLabel,
-                                        sourceTranscriptId = id,
-                                        sourceTranscriptTitle = recordingLabel
-                                    )
-                                )
-                                existingTexts += clean
-                            }
-                        }
-                    }
+                    applySummaryResultToDatabase(id, summary, settings)
                     return
                 }
 
@@ -593,6 +616,248 @@ class OmiForegroundService : Service() {
             }
         } finally {
             inFlightSummaryIds.remove(id)
+        }
+    }
+
+    private suspend fun retranscribeAndSummarizeWithNano(id: Long) {
+        if (!inFlightSummaryIds.add(id)) return
+        try {
+            val dao = app.database.transcriptDao()
+            val entry = dao.getById(id) ?: return
+            val audioPath = entry.audioFilePath
+            if (audioPath.isNullOrBlank() || !File(audioPath).exists()) {
+                dao.updateStatus(id, SummaryStatus.ERROR, "Audio file missing for re-transcription")
+                return
+            }
+            val settings = app.settingsRepository.getSettings()
+            dao.updateStatus(id, SummaryStatus.SUMMARIZING, null)
+
+            val sttRes = app.nanoEngine.retranscribeAudioFile(File(audioPath))
+            val newTranscript = sttRes.getOrNull()
+            if (newTranscript.isNullOrBlank()) {
+                dao.updateStatus(
+                    id,
+                    SummaryStatus.ERROR,
+                    sttRes.exceptionOrNull()?.message ?: "Gemini Nano speech recognition failed"
+                )
+                return
+            }
+
+            dao.updateTranscriptAndSpeakers(id, newTranscript, null)
+            val sumRes = app.nanoEngine.summarizeTranscript(newTranscript, settings.todoGenerationLevel)
+            val summary = sumRes.getOrNull()
+            if (summary != null) {
+                applySummaryResultToDatabase(id, summary, settings)
+            } else {
+                dao.updateStatus(
+                    id,
+                    SummaryStatus.ERROR,
+                    "Re-transcribed locally, but Nano summary failed: ${sumRes.exceptionOrNull()?.message ?: "unknown error"}"
+                )
+            }
+        } finally {
+            inFlightSummaryIds.remove(id)
+        }
+    }
+
+    private suspend fun runQueuedSummaryBatch(force: Boolean = false) {
+        if (!batchRunning.compareAndSet(false, true)) return
+        try {
+            val dao = app.database.transcriptDao()
+            val queued = dao.getQueuedForSummary(limit = 20)
+            if (queued.isEmpty()) return
+
+            val settings = app.settingsRepository.getSettings()
+            if (app.nanoEngine.promptStatus.value is NanoStatus.Checking) {
+                app.nanoEngine.refreshAvailability()
+            }
+            var effectiveMode = ProcessingMode.resolveEffectiveMode(
+                settings.processingMode,
+                app.nanoEngine.isNanoSupported
+            )
+
+            if (effectiveMode == ProcessingMode.ON_DEVICE_NANO) {
+                val ready = app.nanoEngine.ensurePromptModelReady()
+                if (ready.isFailure) {
+                    if (settings.processingMode == ProcessingMode.AUTO && settings.geminiApiKey.isNotBlank()) {
+                        effectiveMode = ProcessingMode.LOW_COST_CLOUD
+                    } else {
+                        if (force) {
+                            val msg = ready.exceptionOrNull()?.message ?: "Gemini Nano unavailable"
+                            queued.forEach { dao.updateStatus(it.id, SummaryStatus.ERROR, msg) }
+                        }
+                        return
+                    }
+                } else {
+                    for (item in queued) {
+                        if (!inFlightSummaryIds.add(item.id)) continue
+                        try {
+                            dao.updateStatus(item.id, SummaryStatus.SUMMARIZING, null)
+                            val res = app.nanoEngine.summarizeTranscript(item.transcript, settings.todoGenerationLevel)
+                            val sum = res.getOrNull()
+                            if (sum != null) {
+                                applySummaryResultToDatabase(item.id, sum, settings)
+                            } else {
+                                dao.updateStatus(
+                                    item.id,
+                                    SummaryStatus.ERROR,
+                                    res.exceptionOrNull()?.message ?: "Gemini Nano summary failed"
+                                )
+                            }
+                        } finally {
+                            inFlightSummaryIds.remove(item.id)
+                        }
+                    }
+                    app.settingsRepository.setLastBatchSummaryRunMs(System.currentTimeMillis())
+                    return
+                }
+            }
+
+            if (effectiveMode == ProcessingMode.FULL_AUDIO_CLOUD) {
+                for (item in queued) {
+                    summarizeTranscriptById(item.id, forceCloudAudio = true)
+                }
+                app.settingsRepository.setLastBatchSummaryRunMs(System.currentTimeMillis())
+                return
+            }
+
+            // LOW_COST_CLOUD: text-only batched requests (up to 8 recordings per API call)
+            if (settings.geminiApiKey.isBlank()) {
+                queued.forEach { dao.updateStatus(it.id, SummaryStatus.NO_API_KEY, "Add Gemini API key in Settings") }
+                return
+            }
+
+            for (chunk in queued.chunked(8)) {
+                val locked = chunk.filter { inFlightSummaryIds.add(it.id) }
+                if (locked.isEmpty()) continue
+                try {
+                    locked.forEach { dao.updateStatus(it.id, SummaryStatus.SUMMARIZING, null) }
+                    val batchRes = app.summarizer.summarizeBatch(
+                        entries = locked,
+                        apiKey = settings.geminiApiKey,
+                        model = settings.summaryModel,
+                        todoLevel = settings.todoGenerationLevel
+                    )
+                    val batch = batchRes.getOrNull()
+                    if (batch != null) {
+                        app.usageTracker.recordSummaryUsage(
+                            model = settings.summaryModel,
+                            inputTokens = batch.inputTokens,
+                            outputTokens = batch.outputTokens
+                        )
+                        for (item in locked) {
+                            val sum = batch.resultsById[item.id]
+                            if (sum != null) {
+                                applySummaryResultToDatabase(item.id, sum, settings)
+                            } else {
+                                dao.updateStatus(item.id, SummaryStatus.QUEUED, null)
+                            }
+                        }
+                    } else {
+                        val err = batchRes.exceptionOrNull()
+                        val isRetryable = err is RetryableGeminiException
+                        locked.forEach { item ->
+                            if (isRetryable && !force) {
+                                dao.updateStatus(item.id, SummaryStatus.QUEUED, null)
+                            } else {
+                                dao.updateStatus(
+                                    item.id,
+                                    SummaryStatus.ERROR,
+                                    err?.message ?: "Batch summarization failed"
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    locked.forEach { inFlightSummaryIds.remove(it.id) }
+                }
+            }
+            app.settingsRepository.setLastBatchSummaryRunMs(System.currentTimeMillis())
+        } finally {
+            batchRunning.set(false)
+        }
+    }
+
+    private suspend fun applySummaryResultToDatabase(
+        id: Long,
+        summary: SummaryResult,
+        settings: com.harkenizer.app.data.AppSettings
+    ) {
+        val dao = app.database.transcriptDao()
+        val latest = dao.getById(id) ?: return
+        val finalCategory = if (latest.category != "Uncategorized" && latest.category.isNotBlank()) {
+            latest.category
+        } else {
+            summary.category
+        }
+        val finalTagsJson = if (!latest.tagsJson.isNullOrBlank() && latest.tags().isNotEmpty()) {
+            latest.tagsJson
+        } else {
+            summary.tagsJson()
+        }
+        val finalTranscript = summary.formattedTranscript?.takeIf { it.isNotBlank() } ?: latest.transcript
+        dao.updateSummary(
+            id = id,
+            transcript = finalTranscript,
+            title = summary.title,
+            summary = summary.summary,
+            keyPointsJson = summary.keyPointsJson(),
+            actionItemsJson = summary.actionItemsJson(),
+            category = finalCategory,
+            tagsJson = finalTagsJson,
+            isLowSubstance = summary.isLowSubstance,
+            speakerSegmentsJson = summary.speakerSegmentsJson() ?: latest.speakerSegmentsJson,
+            status = SummaryStatus.DONE,
+            errorMessage = null
+        )
+        if (settings.todoGenerationLevel.isEnabled &&
+            latest.source != TranscriptSource.GEMINI_LIVE &&
+            !summary.isLowSubstance &&
+            summary.actionItems.isNotEmpty()
+        ) {
+            val recordingLabel = summary.title.ifBlank { "Recording #$id" }
+            val todoDao = app.database.todoDao()
+            val existingTexts = todoDao.getAllNow()
+                .map { it.text }
+                .toMutableList()
+            for (rawAction in summary.actionItems.take(settings.todoGenerationLevel.maxRecordingTodos)) {
+                val clean = rawAction.trim()
+                if (clean.isBlank()) continue
+                if (!DigestPeriodHelper.isDuplicateTodo(clean, existingTexts)) {
+                    todoDao.insert(
+                        TodoItemEntity(
+                            text = clean,
+                            sourceType = TodoSourceType.RECORDING,
+                            sourceLabel = recordingLabel,
+                            sourceTranscriptId = id,
+                            sourceTranscriptTitle = recordingLabel
+                        )
+                    )
+                    existingTexts += clean
+                }
+            }
+        }
+    }
+
+    private fun startBatchSummarySchedulerLoop() {
+        serviceScope.launch {
+            while (isActive) {
+                delay(60_000L)
+                val settings = app.settingsRepository.getSettings()
+                val schedule = settings.autoSummarySchedule
+                if (schedule == AutoSummarySchedule.MANUAL_ONLY || schedule.intervalMs <= 0L) {
+                    continue
+                }
+                val now = System.currentTimeMillis()
+                if (settings.lastBatchSummaryRunMs == 0L) {
+                    app.settingsRepository.setLastBatchSummaryRunMs(now)
+                    continue
+                }
+                val elapsed = now - settings.lastBatchSummaryRunMs
+                if (elapsed >= schedule.intervalMs) {
+                    runQueuedSummaryBatch(force = false)
+                }
+            }
         }
     }
 
@@ -748,6 +1013,9 @@ class OmiForegroundService : Service() {
         const val ACTION_TOGGLE_PAUSE_LISTENING = "com.harkenizer.app.ACTION_TOGGLE_PAUSE_LISTENING"
         const val ACTION_FINALIZE_NOW = "com.harkenizer.app.ACTION_FINALIZE_NOW"
         const val ACTION_RETRY_SUMMARY = "com.harkenizer.app.ACTION_RETRY_SUMMARY"
+        const val ACTION_RUN_SUMMARY_BATCH = "com.harkenizer.app.ACTION_RUN_SUMMARY_BATCH"
+        const val ACTION_RETRANSCRIBE_CLOUD = "com.harkenizer.app.ACTION_RETRANSCRIBE_CLOUD"
+        const val ACTION_RETRANSCRIBE_NANO = "com.harkenizer.app.ACTION_RETRANSCRIBE_NANO"
         const val ACTION_CONNECT_DEVICE = "com.harkenizer.app.ACTION_CONNECT_DEVICE"
 
         const val EXTRA_TRANSCRIPT_ID = "extra_transcript_id"
@@ -798,6 +1066,29 @@ class OmiForegroundService : Service() {
         fun retrySummary(context: Context, transcriptId: Long) {
             val intent = Intent(context, OmiForegroundService::class.java).apply {
                 action = ACTION_RETRY_SUMMARY
+                putExtra(EXTRA_TRANSCRIPT_ID, transcriptId)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun runSummaryBatchNow(context: Context) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_RUN_SUMMARY_BATCH
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun retranscribeWithCloudApi(context: Context, transcriptId: Long) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_RETRANSCRIBE_CLOUD
+                putExtra(EXTRA_TRANSCRIPT_ID, transcriptId)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun retranscribeWithNano(context: Context, transcriptId: Long) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_RETRANSCRIBE_NANO
                 putExtra(EXTRA_TRANSCRIPT_ID, transcriptId)
             }
             ContextCompat.startForegroundService(context, intent)

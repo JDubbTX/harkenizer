@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -100,6 +101,69 @@ enum class TodoGenerationLevel(
     }
 }
 
+enum class ProcessingMode(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    AUTO(
+        key = "auto",
+        label = "Auto (Recommended)",
+        shortLabel = "Auto",
+        description = "Uses free on-device Gemini Nano on supported phones (e.g. Pixel 10), otherwise Low-Cost Cloud."
+    ),
+    ON_DEVICE_NANO(
+        key = "on_device_nano",
+        label = "On-Device Free (Gemini Nano)",
+        shortLabel = "Gemini Nano",
+        description = "100% free & offline via AICore. Never sends audio or transcripts to the cloud automatically."
+    ),
+    LOW_COST_CLOUD(
+        key = "low_cost_cloud",
+        label = "Low-Cost Cloud (Text-Only)",
+        shortLabel = "Low-Cost Cloud",
+        description = "Batches real-conversation transcripts as text only (no WAV or voice profile uploads)."
+    ),
+    FULL_AUDIO_CLOUD(
+        key = "full_audio_cloud",
+        label = "Full Audio Cloud",
+        shortLabel = "Full Audio",
+        description = "Uploads WAV audio + enrolled voice profiles to Gemini API for highest accuracy & speaker ID."
+    );
+
+    companion object {
+        fun fromKey(key: String?): ProcessingMode =
+            entries.firstOrNull { it.key == key } ?: AUTO
+
+        fun resolveEffectiveMode(selected: ProcessingMode, isNanoSupported: Boolean): ProcessingMode {
+            return when (selected) {
+                AUTO -> if (isNanoSupported) ON_DEVICE_NANO else LOW_COST_CLOUD
+                else -> selected
+            }
+        }
+    }
+}
+
+enum class AutoSummarySchedule(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val intervalMs: Long
+) {
+    HOURLY("1h", "Every 1 hour", "1h", 1L * 60L * 60L * 1000L),
+    EVERY_3_HOURS("3h", "Every 3 hours", "3h", 3L * 60L * 60L * 1000L),
+    EVERY_6_HOURS("6h", "Every 6 hours", "6h", 6L * 60L * 60L * 1000L),
+    EVERY_12_HOURS("12h", "Every 12 hours", "12h", 12L * 60L * 60L * 1000L),
+    DAILY("24h", "Once per day", "Daily", 24L * 60L * 60L * 1000L),
+    MANUAL_ONLY("manual", "Manual only", "Manual", 0L);
+
+    companion object {
+        fun fromKey(key: String?): AutoSummarySchedule =
+            entries.firstOrNull { it.key == key } ?: EVERY_3_HOURS
+    }
+}
+
 data class AppSettings(
     val geminiApiKey: String = "",
     val summaryModel: String = DEFAULT_SUMMARY_MODEL,
@@ -107,7 +171,7 @@ data class AppSettings(
     val liveVoice: String = DEFAULT_LIVE_VOICE,
     val savedDeviceAddress: String = "",
     val savedDeviceName: String = "",
-    val silenceTimeoutSeconds: Int = 12,
+    val silenceTimeoutSeconds: Int = 25,
     val usePendantMicForLive: Boolean = true,
     val autoReconnect: Boolean = true,
     val autoStartOnBoot: Boolean = false,
@@ -120,7 +184,13 @@ data class AppSettings(
     val weeklySummariesEnabled: Boolean = true,
     val lastDailySummaryCheckKey: String = "",
     val lastWeeklySummaryCheckKey: String = "",
-    val todoGenerationLevel: TodoGenerationLevel = TodoGenerationLevel.MEDIUM
+    val todoGenerationLevel: TodoGenerationLevel = TodoGenerationLevel.MEDIUM,
+    val processingMode: ProcessingMode = ProcessingMode.AUTO,
+    val autoSummarySchedule: AutoSummarySchedule = AutoSummarySchedule.EVERY_3_HOURS,
+    val lastBatchSummaryRunMs: Long = 0L,
+    val onlyCaptureRealConversations: Boolean = true,
+    val minConversationWords: Int = 20,
+    val minConversationSeconds: Int = 10
 ) {
     companion object {
         const val DEFAULT_SUMMARY_MODEL = "gemini-3.8-flash"
@@ -164,6 +234,12 @@ class SettingsRepository(private val context: Context) {
         val LAST_DAILY_SUMMARY_CHECK_KEY = stringPreferencesKey("last_daily_summary_check_key")
         val LAST_WEEKLY_SUMMARY_CHECK_KEY = stringPreferencesKey("last_weekly_summary_check_key")
         val TODO_GENERATION_LEVEL = stringPreferencesKey("todo_generation_level")
+        val PROCESSING_MODE = stringPreferencesKey("processing_mode")
+        val AUTO_SUMMARY_SCHEDULE = stringPreferencesKey("auto_summary_schedule")
+        val LAST_BATCH_SUMMARY_RUN_MS = longPreferencesKey("last_batch_summary_run_ms")
+        val ONLY_CAPTURE_REAL_CONVERSATIONS = booleanPreferencesKey("only_capture_real_conversations")
+        val MIN_CONVERSATION_WORDS = intPreferencesKey("min_conversation_words")
+        val MIN_CONVERSATION_SECONDS = intPreferencesKey("min_conversation_seconds")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -184,7 +260,7 @@ class SettingsRepository(private val context: Context) {
             liveVoice = prefs[Keys.LIVE_VOICE] ?: AppSettings.DEFAULT_LIVE_VOICE,
             savedDeviceAddress = prefs[Keys.SAVED_DEVICE_ADDRESS] ?: "",
             savedDeviceName = prefs[Keys.SAVED_DEVICE_NAME] ?: "",
-            silenceTimeoutSeconds = prefs[Keys.SILENCE_TIMEOUT_SEC] ?: 12,
+            silenceTimeoutSeconds = prefs[Keys.SILENCE_TIMEOUT_SEC] ?: 25,
             usePendantMicForLive = prefs[Keys.USE_PENDANT_MIC_FOR_LIVE] ?: true,
             autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: true,
             autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false,
@@ -197,7 +273,13 @@ class SettingsRepository(private val context: Context) {
             weeklySummariesEnabled = prefs[Keys.WEEKLY_SUMMARIES_ENABLED] ?: true,
             lastDailySummaryCheckKey = prefs[Keys.LAST_DAILY_SUMMARY_CHECK_KEY] ?: "",
             lastWeeklySummaryCheckKey = prefs[Keys.LAST_WEEKLY_SUMMARY_CHECK_KEY] ?: "",
-            todoGenerationLevel = TodoGenerationLevel.fromKey(prefs[Keys.TODO_GENERATION_LEVEL])
+            todoGenerationLevel = TodoGenerationLevel.fromKey(prefs[Keys.TODO_GENERATION_LEVEL]),
+            processingMode = ProcessingMode.fromKey(prefs[Keys.PROCESSING_MODE]),
+            autoSummarySchedule = AutoSummarySchedule.fromKey(prefs[Keys.AUTO_SUMMARY_SCHEDULE]),
+            lastBatchSummaryRunMs = prefs[Keys.LAST_BATCH_SUMMARY_RUN_MS] ?: 0L,
+            onlyCaptureRealConversations = prefs[Keys.ONLY_CAPTURE_REAL_CONVERSATIONS] ?: true,
+            minConversationWords = prefs[Keys.MIN_CONVERSATION_WORDS] ?: 20,
+            minConversationSeconds = prefs[Keys.MIN_CONVERSATION_SECONDS] ?: 10
         )
     }
 
@@ -287,5 +369,29 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setTodoGenerationLevel(level: TodoGenerationLevel) {
         context.dataStore.edit { it[Keys.TODO_GENERATION_LEVEL] = level.key }
+    }
+
+    suspend fun setProcessingMode(mode: ProcessingMode) {
+        context.dataStore.edit { it[Keys.PROCESSING_MODE] = mode.key }
+    }
+
+    suspend fun setAutoSummarySchedule(schedule: AutoSummarySchedule) {
+        context.dataStore.edit { it[Keys.AUTO_SUMMARY_SCHEDULE] = schedule.key }
+    }
+
+    suspend fun setLastBatchSummaryRunMs(timestampMs: Long) {
+        context.dataStore.edit { it[Keys.LAST_BATCH_SUMMARY_RUN_MS] = timestampMs.coerceAtLeast(0L) }
+    }
+
+    suspend fun setOnlyCaptureRealConversations(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ONLY_CAPTURE_REAL_CONVERSATIONS] = enabled }
+    }
+
+    suspend fun setMinConversationWords(words: Int) {
+        context.dataStore.edit { it[Keys.MIN_CONVERSATION_WORDS] = words.coerceIn(5, 100) }
+    }
+
+    suspend fun setMinConversationSeconds(seconds: Int) {
+        context.dataStore.edit { it[Keys.MIN_CONVERSATION_SECONDS] = seconds.coerceIn(3, 60) }
     }
 }

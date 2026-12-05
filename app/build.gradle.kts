@@ -116,9 +116,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
     buildFeatures {
         compose = true
         buildConfig = true
@@ -136,6 +133,10 @@ android {
 dependencies {
     // On-device STT: Sherpa-ONNX 2.0.3 AAR
     implementation(files("libs/sherpa-onnx-2.0.3.aar"))
+
+    // On-device Gemini Nano Prompt API & Speech Recognition API via AICore
+    implementation("com.google.mlkit:genai-prompt:1.0.0-beta5")
+    implementation("com.google.mlkit:genai-speech-recognition:1.0.0-alpha2")
 
     // Pure-Java Opus decoder for Omi BLE audio packets (zero NDK conflicts)
     implementation("io.github.jaredmdobson:concentus:1.0.1")
@@ -166,7 +167,7 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.1.1")
 
     // Room SQLite Database for transcripts & Gemini summaries
-    val roomVersion = "2.6.1"
+    val roomVersion = "2.8.5"
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
@@ -177,4 +178,10 @@ dependencies {
     // Unit testing
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
 }

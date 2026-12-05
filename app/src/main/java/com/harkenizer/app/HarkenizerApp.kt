@@ -9,6 +9,7 @@ import com.harkenizer.app.data.OmiDatabase
 import com.harkenizer.app.data.SettingsRepository
 import com.harkenizer.app.data.UsageTracker
 import com.harkenizer.app.gemini.GeminiLiveSession
+import com.harkenizer.app.gemini.GeminiNanoEngine
 import com.harkenizer.app.gemini.GeminiSummarizer
 import com.harkenizer.app.gemini.GeminiVoicePreviewer
 import com.harkenizer.app.integrations.DirectCloudTools
@@ -43,6 +44,8 @@ class HarkenizerApp : Application() {
         private set
     lateinit var summarizer: GeminiSummarizer
         private set
+    lateinit var nanoEngine: GeminiNanoEngine
+        private set
     lateinit var liveSession: GeminiLiveSession
         private set
     lateinit var voicePreviewer: GeminiVoicePreviewer
@@ -76,6 +79,7 @@ class HarkenizerApp : Application() {
         audioFileImporter = AudioFileImporter(this)
         transcriber = AlwaysOnTranscriber(wavRecorder)
         summarizer = GeminiSummarizer()
+        nanoEngine = GeminiNanoEngine(this, summarizer)
         liveSession = GeminiLiveSession(this)
         voicePreviewer = GeminiVoicePreviewer(this)
         mcpRepository = McpRepository(this)

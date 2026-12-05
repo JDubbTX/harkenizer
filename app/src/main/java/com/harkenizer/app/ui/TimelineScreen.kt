@@ -67,6 +67,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -89,10 +90,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harkenizer.app.audio.PlaybackState
+import com.harkenizer.app.data.AutoSummarySchedule
 import com.harkenizer.app.data.DefaultCategories
 import com.harkenizer.app.data.SummaryStatus
 import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
+import com.harkenizer.app.gemini.NanoStatus
 import com.harkenizer.app.integrations.ShareHelper
 import com.harkenizer.app.ui.theme.AmberAccent
 import com.harkenizer.app.ui.timeline.AssignSpeakerVoiceDialog
@@ -121,6 +124,8 @@ fun TimelineScreen(
     val importStatus by viewModel.importStatus.collectAsStateWithLifecycle()
     val voiceProfiles by viewModel.voiceProfiles.collectAsStateWithLifecycle()
     val focusedRecordingId by viewModel.focusedRecordingId.collectAsStateWithLifecycle()
+    val queuedSummaryCount by viewModel.queuedSummaryCount.collectAsStateWithLifecycle()
+    val nanoSpeechStatus by viewModel.nanoSpeechStatus.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val listState = rememberLazyListState()
     var highlightedRecordingId by remember { mutableStateOf<Long?>(null) }
@@ -136,6 +141,7 @@ fun TimelineScreen(
     var editingItem by remember { mutableStateOf<TranscriptEntity?>(null) }
     var deletingItem by remember { mutableStateOf<TranscriptEntity?>(null) }
     var assigningSpeaker by remember { mutableStateOf<Pair<TranscriptEntity, String>?>(null) }
+    var retranscribingItem by remember { mutableStateOf<TranscriptEntity?>(null) }
 
     val availableCategories = remember(allTranscripts) {
         allTranscripts
@@ -305,6 +311,51 @@ fun TimelineScreen(
                 AudioImportStatus.Idle -> Unit
             }
 
+            if (queuedSummaryCount > 0) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Schedule,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            val schedDesc = if (settings.autoSummarySchedule == AutoSummarySchedule.MANUAL_ONLY) {
+                                "$queuedSummaryCount saved locally (Manual mode)"
+                            } else {
+                                "$queuedSummaryCount queued (${settings.autoSummarySchedule.label.lowercase()})"
+                            }
+                            Text(
+                                text = schedDesc,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(
+                            onClick = { viewModel.runSummaryBatchNow() },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                        ) {
+                            Text("Summarize Now", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { viewModel.updateSearchQuery(it) },
@@ -455,12 +506,14 @@ fun TimelineScreen(
                         voiceProfiles = voiceProfiles,
                         autoDeleteEnabled = settings.autoDeleteLowSubstance,
                         retentionDays = settings.lowSubstanceRetentionDays,
+                        autoSummarySchedule = settings.autoSummarySchedule,
                         isHighlighted = (item.id == highlightedRecordingId),
                         onPlayPause = { path -> viewModel.togglePlayRecording(item.id, path) },
                         onSeek = { posMs -> viewModel.seekRecording(item.id, posMs) },
                         onToggleStar = { viewModel.toggleStar(item.id, item.isStarred) },
                         onEditOrganization = { editingItem = item },
                         onRetry = { viewModel.retrySummary(item.id) },
+                        onOpenRetranscribe = { retranscribingItem = item },
                         onRequestDelete = { deletingItem = item },
                         onTagClick = { tag -> viewModel.updateSearchQuery(tag) },
                         onAssignSpeaker = { speakerLabel -> assigningSpeaker = item to speakerLabel },
@@ -565,6 +618,81 @@ fun TimelineScreen(
         )
     }
 
+    // Re-transcribe Recording Dialog (Gemini Cloud API vs On-Device Gemini Nano)
+    retranscribingItem?.let { item ->
+        val hasApiKey = settings.geminiApiKey.isNotBlank()
+        val isNanoSpeechSupported = nanoSpeechStatus !is NanoStatus.Unavailable
+        AlertDialog(
+            onDismissRequest = { retranscribingItem = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text(
+                    text = "Re-transcribe Recording",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Choose how to re-transcribe and re-summarize the saved audio for this conversation:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Button(
+                        onClick = {
+                            viewModel.retranscribeWithCloudApi(item.id)
+                            retranscribingItem = null
+                        },
+                        enabled = hasApiKey,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Gemini API (Cloud Audio + Voice ID)")
+                    }
+                    Text(
+                        text = if (hasApiKey) {
+                            "Highest accuracy in noise & multi-speaker rooms; matches enrolled Voice Profiles (uses cloud API tokens)."
+                        } else {
+                            "Requires a Gemini API key in Settings."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.retranscribeWithNano(item.id)
+                            retranscribingItem = null
+                        },
+                        enabled = isNanoSpeechSupported,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Gemini Nano (Free On-Device)")
+                    }
+                    Text(
+                        text = when (val st = nanoSpeechStatus) {
+                            NanoStatus.Available -> "100% free & offline via AICore speech recognition + Nano summary."
+                            NanoStatus.Downloadable -> "100% free & offline (downloads on-device speech model on first use)."
+                            is NanoStatus.Downloading -> "Downloading on-device speech model..."
+                            NanoStatus.Checking -> "Checking device Gemini Nano speech support..."
+                            is NanoStatus.Unavailable -> st.reason
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { retranscribingItem = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     // Delete Confirmation Dialog
     deletingItem?.let { item ->
         AlertDialog(
@@ -602,12 +730,14 @@ private fun TranscriptSummaryCard(
     voiceProfiles: List<VoiceProfile>,
     autoDeleteEnabled: Boolean,
     retentionDays: Int,
+    autoSummarySchedule: AutoSummarySchedule,
     isHighlighted: Boolean = false,
     onPlayPause: (String) -> Unit,
     onSeek: (Int) -> Unit,
     onToggleStar: () -> Unit,
     onEditOrganization: () -> Unit,
     onRetry: () -> Unit,
+    onOpenRetranscribe: () -> Unit,
     onRequestDelete: () -> Unit,
     onTagClick: (String) -> Unit,
     onAssignSpeaker: (String) -> Unit,
@@ -910,6 +1040,40 @@ private fun TranscriptSummaryCard(
 
             // Title & Summary Status
             when (item.summaryStatus) {
+                SummaryStatus.QUEUED -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Schedule,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (autoSummarySchedule == AutoSummarySchedule.MANUAL_ONLY) {
+                                    "Captured locally (Manual mode)"
+                                } else {
+                                    "Queued for ${autoSummarySchedule.label.lowercase()} summary"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                        TextButton(onClick = onRetry) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Summarize")
+                        }
+                    }
+                }
                 SummaryStatus.PENDING, SummaryStatus.SUMMARIZING -> {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1036,6 +1200,36 @@ private fun TranscriptSummaryCard(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (hasPlayableAudio &&
+                        item.summaryStatus !in listOf(SummaryStatus.SUMMARIZING, SummaryStatus.RETRYING)
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onOpenRetranscribe() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.AutoAwesome,
+                                    contentDescription = "Re-transcribe audio",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = "Re-transcribe",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
                     if (hasPlayableAudio && item.summaryStatus == SummaryStatus.DONE && voiceProfiles.isNotEmpty()) {
                         Surface(
                             color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),

@@ -26,6 +26,35 @@ class CostControlSettingsTest {
     }
 
     @Test
+    fun liveVoiceModeRoundTripsAndResolvesAuto() {
+        LiveVoiceMode.entries.forEach { mode ->
+            assertEquals(mode, LiveVoiceMode.fromKey(mode.key))
+        }
+        assertEquals(LiveVoiceMode.AUTO, LiveVoiceMode.fromKey("unknown"))
+
+        assertEquals(
+            LiveVoiceMode.ON_DEVICE_NANO,
+            LiveVoiceMode.resolveEffectiveMode(LiveVoiceMode.AUTO, isNanoSupported = true, hasApiKey = true)
+        )
+        assertEquals(
+            LiveVoiceMode.CLOUD_API,
+            LiveVoiceMode.resolveEffectiveMode(LiveVoiceMode.AUTO, isNanoSupported = false, hasApiKey = true)
+        )
+        assertEquals(
+            LiveVoiceMode.ON_DEVICE_NANO,
+            LiveVoiceMode.resolveEffectiveMode(LiveVoiceMode.AUTO, isNanoSupported = false, hasApiKey = false)
+        )
+        assertEquals(
+            LiveVoiceMode.CLOUD_API,
+            LiveVoiceMode.resolveEffectiveMode(LiveVoiceMode.CLOUD_API, isNanoSupported = true, hasApiKey = true)
+        )
+        assertEquals(
+            LiveVoiceMode.ON_DEVICE_NANO,
+            LiveVoiceMode.resolveEffectiveMode(LiveVoiceMode.ON_DEVICE_NANO, isNanoSupported = false, hasApiKey = true)
+        )
+    }
+
+    @Test
     fun autoSummaryScheduleIntervalsAndKeyRoundTrips() {
         assertEquals(1L * 3_600_000L, AutoSummarySchedule.HOURLY.intervalMs)
         assertEquals(3L * 3_600_000L, AutoSummarySchedule.EVERY_3_HOURS.intervalMs)

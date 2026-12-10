@@ -24,6 +24,7 @@ import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.DigestPeriodType
 import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.gemini.LiveSessionState
+import com.harkenizer.app.gemini.LiveVoiceBackend
 import com.harkenizer.app.service.OmiForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -586,9 +587,15 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
             else -> AutoArtworkRenderer.AutoVisualState.IDLE
         }
 
+        val liveLabel = if (app.liveSession.activeBackend.value == LiveVoiceBackend.ON_DEVICE_NANO) {
+            "Gemini Nano Live"
+        } else {
+            "Gemini Live"
+        }
+
         val (title, subtitle) = when {
             liveState == LiveSessionState.CONNECTING ->
-                "Gemini Live" to "Connecting voice assistant..."
+                liveLabel to "Connecting voice assistant..."
             liveState == LiveSessionState.LISTENING -> {
                 val route = state.activeAudioRoute?.takeIf { it.isNotBlank() }
                 val listeningSubtitle = if (route != null) {
@@ -596,12 +603,12 @@ class HarkenizerAutoService : MediaBrowserServiceCompat() {
                 } else {
                     "Speak now \u2022 Tap Stop to end conversation"
                 }
-                "Gemini Live \u2022 Listening" to listeningSubtitle
+                "$liveLabel \u2022 Listening" to listeningSubtitle
             }
             liveState == LiveSessionState.SPEAKING ->
-                "Gemini Live \u2022 Speaking" to "Tap Stop to end conversation"
+                "$liveLabel \u2022 Speaking" to "Tap Stop to end conversation"
             liveState == LiveSessionState.ERROR ->
-                "Gemini Live Error" to (app.liveSession.errorMessage.value ?: "Tap Sparkle to retry")
+                "$liveLabel Error" to (app.liveSession.errorMessage.value ?: "Tap Sparkle to retry")
             state.isGeneratingBriefing ->
                 dayHeading to "Summarizing recordings..."
             state.isSpeakingBriefing ->

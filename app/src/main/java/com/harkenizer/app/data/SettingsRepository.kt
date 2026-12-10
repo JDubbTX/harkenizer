@@ -145,6 +145,52 @@ enum class ProcessingMode(
     }
 }
 
+enum class LiveVoiceMode(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    AUTO(
+        key = "auto",
+        label = "Auto (Recommended)",
+        shortLabel = "Auto",
+        description = "Uses free on-device Gemini Nano voice on supported phones (e.g. Pixel 10), otherwise Gemini Live Cloud API."
+    ),
+    ON_DEVICE_NANO(
+        key = "on_device_nano",
+        label = "On-Device Free (Gemini Nano)",
+        shortLabel = "Nano Free",
+        description = "100% free & offline via Pixel built-in Gemini Nano AI, local speech recognition, and device voice ($0 API cost)."
+    ),
+    CLOUD_API(
+        key = "cloud_api",
+        label = "Gemini Live Cloud API",
+        shortLabel = "Cloud API",
+        description = "Native audio streaming via Gemini Live API with custom voices & live tool calling (uses API credits)."
+    );
+
+    companion object {
+        fun fromKey(key: String?): LiveVoiceMode =
+            entries.firstOrNull { it.key == key } ?: AUTO
+
+        fun resolveEffectiveMode(
+            selected: LiveVoiceMode,
+            isNanoSupported: Boolean,
+            hasApiKey: Boolean
+        ): LiveVoiceMode {
+            return when (selected) {
+                AUTO -> when {
+                    isNanoSupported -> ON_DEVICE_NANO
+                    hasApiKey -> CLOUD_API
+                    else -> ON_DEVICE_NANO
+                }
+                else -> selected
+            }
+        }
+    }
+}
+
 enum class AutoSummarySchedule(
     val key: String,
     val label: String,
@@ -186,6 +232,7 @@ data class AppSettings(
     val lastWeeklySummaryCheckKey: String = "",
     val todoGenerationLevel: TodoGenerationLevel = TodoGenerationLevel.MEDIUM,
     val processingMode: ProcessingMode = ProcessingMode.AUTO,
+    val liveVoiceMode: LiveVoiceMode = LiveVoiceMode.AUTO,
     val autoSummarySchedule: AutoSummarySchedule = AutoSummarySchedule.EVERY_3_HOURS,
     val lastBatchSummaryRunMs: Long = 0L,
     val onlyCaptureRealConversations: Boolean = true,
@@ -235,6 +282,7 @@ class SettingsRepository(private val context: Context) {
         val LAST_WEEKLY_SUMMARY_CHECK_KEY = stringPreferencesKey("last_weekly_summary_check_key")
         val TODO_GENERATION_LEVEL = stringPreferencesKey("todo_generation_level")
         val PROCESSING_MODE = stringPreferencesKey("processing_mode")
+        val LIVE_VOICE_MODE = stringPreferencesKey("live_voice_mode")
         val AUTO_SUMMARY_SCHEDULE = stringPreferencesKey("auto_summary_schedule")
         val LAST_BATCH_SUMMARY_RUN_MS = longPreferencesKey("last_batch_summary_run_ms")
         val ONLY_CAPTURE_REAL_CONVERSATIONS = booleanPreferencesKey("only_capture_real_conversations")
@@ -275,6 +323,7 @@ class SettingsRepository(private val context: Context) {
             lastWeeklySummaryCheckKey = prefs[Keys.LAST_WEEKLY_SUMMARY_CHECK_KEY] ?: "",
             todoGenerationLevel = TodoGenerationLevel.fromKey(prefs[Keys.TODO_GENERATION_LEVEL]),
             processingMode = ProcessingMode.fromKey(prefs[Keys.PROCESSING_MODE]),
+            liveVoiceMode = LiveVoiceMode.fromKey(prefs[Keys.LIVE_VOICE_MODE]),
             autoSummarySchedule = AutoSummarySchedule.fromKey(prefs[Keys.AUTO_SUMMARY_SCHEDULE]),
             lastBatchSummaryRunMs = prefs[Keys.LAST_BATCH_SUMMARY_RUN_MS] ?: 0L,
             onlyCaptureRealConversations = prefs[Keys.ONLY_CAPTURE_REAL_CONVERSATIONS] ?: true,
@@ -373,6 +422,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setProcessingMode(mode: ProcessingMode) {
         context.dataStore.edit { it[Keys.PROCESSING_MODE] = mode.key }
+    }
+
+    suspend fun setLiveVoiceMode(mode: LiveVoiceMode) {
+        context.dataStore.edit { it[Keys.LIVE_VOICE_MODE] = mode.key }
     }
 
     suspend fun setAutoSummarySchedule(schedule: AutoSummarySchedule) {

@@ -100,6 +100,7 @@ import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.data.AppSettings
 import com.harkenizer.app.data.AutoSummarySchedule
 import com.harkenizer.app.data.ColorTheme
+import com.harkenizer.app.data.LiveVoiceMode
 import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.RecordingStorageItem
 import com.harkenizer.app.data.StorageSortBy
@@ -187,9 +188,22 @@ fun SettingsScreen(
             emptyList()
         }
     }
+    val isNanoSupported = nanoPromptStatus is NanoStatus.Available ||
+        nanoPromptStatus is NanoStatus.Downloadable ||
+        nanoPromptStatus is NanoStatus.Downloading
+    val effectiveProcessingMode = ProcessingMode.resolveEffectiveMode(settings.processingMode, isNanoSupported)
+    val effectiveLiveVoiceMode = LiveVoiceMode.resolveEffectiveMode(
+        selected = settings.liveVoiceMode,
+        isNanoSupported = isNanoSupported,
+        hasApiKey = settings.geminiApiKey.isNotBlank()
+    )
+    val needsCloudApiKey = settings.geminiApiKey.isBlank() &&
+        (effectiveProcessingMode != ProcessingMode.ON_DEVICE_NANO ||
+            effectiveLiveVoiceMode != LiveVoiceMode.ON_DEVICE_NANO)
+
     var expandedSections by remember {
         mutableStateOf(
-            if (settings.geminiApiKey.isBlank()) setOf("gemini_api") else emptySet()
+            if (needsCloudApiKey) setOf("gemini_api") else emptySet()
         )
     }
 
@@ -324,14 +338,10 @@ fun SettingsScreen(
 
         // 0b. AI Mode, Batch Schedule & Cost Control
         item {
-            val isNanoSupported = nanoPromptStatus is NanoStatus.Available ||
-                nanoPromptStatus is NanoStatus.Downloadable ||
-                nanoPromptStatus is NanoStatus.Downloading
-            val effectiveMode = ProcessingMode.resolveEffectiveMode(settings.processingMode, isNanoSupported)
             val modeLabel = if (settings.processingMode == ProcessingMode.AUTO) {
-                "Auto (${effectiveMode.shortLabel})"
+                "Auto (${effectiveProcessingMode.shortLabel})"
             } else {
-                effectiveMode.shortLabel
+                effectiveProcessingMode.shortLabel
             }
             val queueSuffix = if (queuedSummaryCount > 0) " • $queuedSummaryCount queued" else ""
             SettingsSectionCard(
@@ -343,8 +353,8 @@ fun SettingsScreen(
             ) {
                 val (nanoBadgeText, nanoBadgeColor) = when (val st = nanoPromptStatus) {
                     NanoStatus.Checking -> "Checking Gemini Nano support on this phone..." to MaterialTheme.colorScheme.onSurfaceVariant
-                    NanoStatus.Available -> "Gemini Nano Ready on this device — Free & Offline ($0/day)" to MaterialTheme.colorScheme.tertiary
-                    NanoStatus.Downloadable -> "Gemini Nano supported on this phone — tap Download for free offline summaries" to MaterialTheme.colorScheme.primary
+                    NanoStatus.Available -> "Gemini Nano Ready on this device — Free & Offline for Summaries & Live Voice ($0/day)" to MaterialTheme.colorScheme.tertiary
+                    NanoStatus.Downloadable -> "Gemini Nano supported on this phone — tap Download for free offline summaries & voice" to MaterialTheme.colorScheme.primary
                     is NanoStatus.Downloading -> {
                         val mb = st.bytesDownloaded / (1024f * 1024f)
                         if (mb > 0.1f) {
@@ -400,7 +410,7 @@ fun SettingsScreen(
                 }
                 Text(
                     text = if (settings.processingMode == ProcessingMode.AUTO) {
-                        "Auto active: ${effectiveMode.label} — ${effectiveMode.description}"
+                        "Auto active: ${effectiveProcessingMode.label} — ${effectiveProcessingMode.description}"
                     } else {
                         settings.processingMode.description
                     },
@@ -695,13 +705,43 @@ fun SettingsScreen(
 
         // 2. Gemini Models & Voice
         item {
+            val modelsSubtitle = if (effectiveLiveVoiceMode == LiveVoiceMode.ON_DEVICE_NANO) {
+                "Nano Free Live • ${settings.summaryModel}"
+            } else {
+                "${settings.summaryModel} • ${settings.liveVoice}"
+            }
             SettingsSectionCard(
                 title = "Gemini Models & Live Voice",
-                subtitle = "${settings.summaryModel} • ${settings.liveVoice}",
+                subtitle = modelsSubtitle,
                 icon = Icons.Rounded.AutoAwesome,
                 expanded = "models" in expandedSections,
                 onToggle = { toggleSection("models") }
             ) {
+                Text("Live Voice Engine", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    LiveVoiceMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.liveVoiceMode == mode,
+                            onClick = { viewModel.setLiveVoiceMode(mode) },
+                            label = { Text(mode.shortLabel) }
+                        )
+                    }
+                }
+                Text(
+                    text = if (settings.liveVoiceMode == LiveVoiceMode.AUTO) {
+                        "Auto active: ${effectiveLiveVoiceMode.label} — ${effectiveLiveVoiceMode.description}"
+                    } else {
+                        settings.liveVoiceMode.description
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
                 Text("Summarization Model", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AppSettings.AVAILABLE_SUMMARY_MODELS.forEach { model ->

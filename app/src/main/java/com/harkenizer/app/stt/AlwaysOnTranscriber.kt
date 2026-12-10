@@ -34,6 +34,11 @@ data class CompletedTranscript(
     val audioFilePath: String? = null
 )
 
+data class LiveSttDecodeResult(
+    val partialText: String,
+    val finalizedSegment: String?
+)
+
 /**
  * Always-on streaming speech-to-text engine running locally on the phone via Sherpa-ONNX.
  * Consumes 16kHz PCM audio frames decoded from the Omi pendant, emits live captions,
@@ -187,6 +192,51 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
         scope.launch {
             finalizeCurrentSegmentInternal(forceSave = forceSave)
         }
+    }
+
+    /**
+     * Dedicated streaming decoder handle backed by the loaded Sherpa-ONNX recognizer for
+     * low-latency turn-by-turn voice conversations when GenAI speech recognition is unavailable.
+     */
+    inner class LiveTurnDecoder internal constructor(
+        private val rec: OnlineRecognizer,
+        private val tempStream: OnlineStream
+    ) {
+        suspend fun acceptPcmBytes(pcm16kBytes: ByteArray): LiveSttDecodeResult = withContext(sttDispatcher) {
+            val sampleCount = pcm16kBytes.size / 2
+            if (sampleCount <= 0) {
+                return@withContext LiveSttDecodeResult(partialText = "", finalizedSegment = null)
+            }
+            val floats = FloatArray(sampleCount) { i ->
+                val lo = pcm16kBytes[i * 2].toInt() and 0xFF
+                val hi = pcm16kBytes[i * 2 + 1].toInt()
+                ((hi shl 8) or lo).toShort() / 32768f
+            }
+            tempStream.acceptWaveform(floats, OmiProtocol.TARGET_SAMPLE_RATE)
+            while (rec.isReady(tempStream)) {
+                rec.decode(tempStream)
+            }
+            val text = rec.getResult(tempStream).text.trim()
+            if (rec.isEndpoint(tempStream)) {
+                rec.reset(tempStream)
+                LiveSttDecodeResult(partialText = "", finalizedSegment = text.takeIf { it.isNotBlank() })
+            } else {
+                LiveSttDecodeResult(partialText = text, finalizedSegment = null)
+            }
+        }
+
+        suspend fun reset() = withContext(sttDispatcher) {
+            runCatching { rec.reset(tempStream) }
+        }
+
+        suspend fun release() = withContext(sttDispatcher) {
+            runCatching { tempStream.release() }
+        }
+    }
+
+    suspend fun openLiveTurnDecoder(): LiveTurnDecoder? = withContext(sttDispatcher) {
+        val rec = recognizer ?: return@withContext null
+        runCatching { LiveTurnDecoder(rec, rec.createStream("")) }.getOrNull()
     }
 
     /**

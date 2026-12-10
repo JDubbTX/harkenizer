@@ -87,9 +87,13 @@ import com.harkenizer.app.audio.AvailableExternalMic
 import com.harkenizer.app.audio.MicInputPreference
 import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.ble.ScannedOmiDevice
+import com.harkenizer.app.data.LiveVoiceMode
+import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.TodoItemEntity
 import com.harkenizer.app.gemini.LiveChatTurn
 import com.harkenizer.app.gemini.LiveSessionState
+import com.harkenizer.app.gemini.LiveVoiceBackend
+import com.harkenizer.app.gemini.NanoStatus
 import com.harkenizer.app.stt.ModelStatus
 import com.harkenizer.app.ui.theme.AmberAccent
 
@@ -125,9 +129,21 @@ fun LiveScreen(
     val liveSessionState by viewModel.liveSessionState.collectAsStateWithLifecycle()
     val liveTurns by viewModel.liveTurns.collectAsStateWithLifecycle()
     val liveError by viewModel.liveError.collectAsStateWithLifecycle()
+    val liveVoiceBackend by viewModel.liveVoiceBackend.collectAsStateWithLifecycle()
+    val liveStatusDetail by viewModel.liveStatusDetail.collectAsStateWithLifecycle()
+    val nanoPromptStatus by viewModel.nanoPromptStatus.collectAsStateWithLifecycle()
     val isRefreshingLive by viewModel.isRefreshingLive.collectAsStateWithLifecycle()
     val todoItems by viewModel.todoItems.collectAsStateWithLifecycle()
     val openTodos = remember(todoItems) { todoItems.filter { !it.isDone } }
+    val isNanoSupported = nanoPromptStatus is NanoStatus.Available ||
+        nanoPromptStatus is NanoStatus.Downloadable ||
+        nanoPromptStatus is NanoStatus.Downloading
+    val effectiveProcessingMode = ProcessingMode.resolveEffectiveMode(settings.processingMode, isNanoSupported)
+    val effectiveLiveVoiceMode = LiveVoiceMode.resolveEffectiveMode(
+        selected = settings.liveVoiceMode,
+        isNanoSupported = isNanoSupported,
+        hasApiKey = settings.geminiApiKey.isNotBlank()
+    )
     var showPairingHelp by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
@@ -200,12 +216,15 @@ fun LiveScreen(
             }
         }
 
-        // Gemini API Key Banner
-        if (settings.geminiApiKey.isBlank()) {
+        // Gemini API Key Banner (hidden when Pixel Gemini Nano handles both summaries & live voice free)
+        if (settings.geminiApiKey.isBlank() &&
+            (effectiveProcessingMode != ProcessingMode.ON_DEVICE_NANO ||
+                effectiveLiveVoiceMode != LiveVoiceMode.ON_DEVICE_NANO)
+        ) {
             item {
                 SetupBannerCard(
                     title = "Connect Google Gemini",
-                    body = "Add your Gemini API key in Settings to enable instant summaries and 2-way voice conversations (Google AI Pro includes monthly developer credits).",
+                    body = "Add your Gemini API key in Settings for cloud summaries & cloud 2-way voice (or switch to Free On-Device Gemini Nano).",
                     buttonText = "Open Settings",
                     accentColor = MaterialTheme.colorScheme.secondary,
                     icon = Icons.Rounded.Key,
@@ -268,9 +287,15 @@ fun LiveScreen(
                 state = liveSessionState,
                 turns = liveTurns,
                 error = liveError,
+                liveVoiceMode = settings.liveVoiceMode,
+                effectiveLiveVoiceMode = effectiveLiveVoiceMode,
+                activeBackend = liveVoiceBackend,
+                statusDetail = liveStatusDetail,
+                isNanoSupported = isNanoSupported,
                 usingPendantMic = settings.usePendantMicForLive &&
                     !isUsingPhoneMic &&
                     (connectionState == BleConnectionState.STREAMING || connectionState == BleConnectionState.CONNECTED),
+                onSelectLiveVoiceMode = { viewModel.setLiveVoiceMode(it) },
                 onToggleLive = { viewModel.toggleGeminiLive() }
             )
         }
@@ -844,12 +869,24 @@ private fun GeminiLiveVoiceCard(
     state: LiveSessionState,
     turns: List<LiveChatTurn>,
     error: String?,
+    liveVoiceMode: LiveVoiceMode,
+    effectiveLiveVoiceMode: LiveVoiceMode,
+    activeBackend: LiveVoiceBackend,
+    statusDetail: String?,
+    isNanoSupported: Boolean,
     usingPendantMic: Boolean,
+    onSelectLiveVoiceMode: (LiveVoiceMode) -> Unit,
     onToggleLive: () -> Unit
 ) {
     val isActive = state == LiveSessionState.CONNECTING ||
         state == LiveSessionState.LISTENING ||
         state == LiveSessionState.SPEAKING
+
+    val isUsingOnDevice = when (activeBackend) {
+        LiveVoiceBackend.ON_DEVICE_NANO -> true
+        LiveVoiceBackend.CLOUD_API -> false
+        LiveVoiceBackend.NONE -> effectiveLiveVoiceMode == LiveVoiceMode.ON_DEVICE_NANO
+    }
 
     val borderColor by animateColorAsState(
         targetValue = when (state) {
@@ -875,7 +912,11 @@ private fun GeminiLiveVoiceCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
                     Column {
                         Text(
@@ -883,17 +924,60 @@ private fun GeminiLiveVoiceCard(
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
+                        val subtitleText = when {
+                            isActive && !statusDetail.isNullOrBlank() -> statusDetail
+                            state == LiveSessionState.IDLE && isUsingOnDevice ->
+                                "Free on-device Pixel AI (Gemini Nano) • $0 cost"
+                            state == LiveSessionState.IDLE ->
+                                "Push pendant button or tap to start 2-way voice"
+                            state == LiveSessionState.CONNECTING ->
+                                if (isUsingOnDevice) "Preparing Gemini Nano..." else "Connecting to Gemini Live..."
+                            state == LiveSessionState.LISTENING ->
+                                if (usingPendantMic) "Listening via Omi pendant mic..." else "Listening via phone mic..."
+                            state == LiveSessionState.SPEAKING ->
+                                if (isUsingOnDevice) "Gemini Nano is speaking... (speak anytime to interrupt)" else "Gemini is speaking... (speak anytime to interrupt)"
+                            else -> "Voice session error"
+                        }
                         Text(
-                            text = when (state) {
-                                LiveSessionState.IDLE -> "Push pendant button or tap to start 2-way voice"
-                                LiveSessionState.CONNECTING -> "Connecting to Gemini Live..."
-                                LiveSessionState.LISTENING ->
-                                    if (usingPendantMic) "Listening via Omi pendant mic..." else "Listening via phone mic..."
-                                LiveSessionState.SPEAKING -> "Gemini is speaking... (speak anytime to interrupt)"
-                                LiveSessionState.ERROR -> "Voice session error"
-                            },
+                            text = subtitleText,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                val badgeColor = if (isUsingOnDevice) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary
+                Surface(
+                    color = badgeColor.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.border(1.dp, badgeColor.copy(alpha = 0.4f), RoundedCornerShape(50))
+                ) {
+                    Text(
+                        text = if (isUsingOnDevice) "Free • On-Device" else "Cloud API",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (!isActive) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LiveVoiceMode.entries.forEach { mode ->
+                        val chipLabel = if (mode == LiveVoiceMode.AUTO && isNanoSupported) {
+                            "Auto (Nano Free)"
+                        } else {
+                            mode.shortLabel
+                        }
+                        FilterChip(
+                            selected = liveVoiceMode == mode,
+                            onClick = { onSelectLiveVoiceMode(mode) },
+                            label = { Text(chipLabel) }
                         )
                     }
                 }
@@ -950,7 +1034,12 @@ private fun GeminiLiveVoiceCard(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = if (isActive) "End Gemini Conversation" else "Start 2-Way Conversation",
+                    text = when {
+                        isActive && isUsingOnDevice -> "End Gemini Nano Conversation"
+                        isActive -> "End Gemini Conversation"
+                        isUsingOnDevice -> "Start Free On-Device Voice"
+                        else -> "Start 2-Way Conversation"
+                    },
                     fontWeight = FontWeight.SemiBold
                 )
             }

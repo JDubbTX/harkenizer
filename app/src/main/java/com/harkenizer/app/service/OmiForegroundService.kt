@@ -26,6 +26,7 @@ import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.ble.OmiButtonEvent
 import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.AutoSummarySchedule
+import com.harkenizer.app.data.LiveVoiceMode
 import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.SummaryStatus
 import com.harkenizer.app.data.TodoItemEntity
@@ -33,6 +34,7 @@ import com.harkenizer.app.data.TodoSourceType
 import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.gemini.LiveSessionState
+import com.harkenizer.app.gemini.LiveVoiceBackend
 import com.harkenizer.app.gemini.NanoStatus
 import com.harkenizer.app.gemini.RecordingMemoryTools
 import com.harkenizer.app.gemini.RetryableGeminiException
@@ -279,11 +281,16 @@ class OmiForegroundService : Service() {
                 val isLive = liveState == LiveSessionState.CONNECTING ||
                     liveState == LiveSessionState.LISTENING ||
                     liveState == LiveSessionState.SPEAKING
+                val livePrefix = if (app.liveSession.activeBackend.value == LiveVoiceBackend.ON_DEVICE_NANO) {
+                    "Gemini Nano Live (Free)"
+                } else {
+                    "Gemini Live"
+                }
 
                 val text = when {
-                    liveState == LiveSessionState.SPEAKING -> "Gemini Live: Speaking..."
-                    liveState == LiveSessionState.LISTENING -> "Gemini Live: Listening (tap button to end)"
-                    liveState == LiveSessionState.CONNECTING -> "Connecting to Gemini Live..."
+                    liveState == LiveSessionState.SPEAKING -> "$livePrefix: Speaking..."
+                    liveState == LiveSessionState.LISTENING -> "$livePrefix: Listening (tap button to end)"
+                    liveState == LiveSessionState.CONNECTING -> "Connecting to $livePrefix..."
                     bleState == BleConnectionState.STREAMING -> {
                         val sttStr = when {
                             isPaused -> "Listening Paused"
@@ -351,11 +358,13 @@ class OmiForegroundService : Service() {
             }
 
             val settings = app.settingsRepository.getSettings()
-            app.usageTracker.recordLiveAudioUsage(
-                model = settings.liveModel,
-                inputSeconds = stopResult.inputAudioSeconds,
-                outputSeconds = stopResult.outputAudioSeconds
-            )
+            if (stopResult.inputAudioSeconds > 0.0 || stopResult.outputAudioSeconds > 0.0) {
+                app.usageTracker.recordLiveAudioUsage(
+                    model = settings.liveModel,
+                    inputSeconds = stopResult.inputAudioSeconds,
+                    outputSeconds = stopResult.outputAudioSeconds
+                )
+            }
 
             // Save the 2-way Gemini voice conversation as QUEUED for the user's summary batch
             if (stopResult.transcript.isNotBlank()) {
@@ -377,8 +386,69 @@ class OmiForegroundService : Service() {
         }
 
         val settings = app.settingsRepository.getSettings()
+        if (app.nanoEngine.promptStatus.value is NanoStatus.Checking) {
+            app.nanoEngine.refreshAvailability()
+        }
+        val effectiveLiveMode = LiveVoiceMode.resolveEffectiveMode(
+            selected = settings.liveVoiceMode,
+            isNanoSupported = app.nanoEngine.isNanoSupported,
+            hasApiKey = settings.geminiApiKey.isNotBlank()
+        )
+
+        val isCarConnected = HarkenizerAutoService.isConnectedToCar(app)
+        val usePendantMic = !isCarConnected &&
+            settings.usePendantMicForLive &&
+            !app.bleManager.isUsingPhoneMic.value &&
+            (app.bleManager.connectionState.value == BleConnectionState.STREAMING ||
+                app.bleManager.connectionState.value == BleConnectionState.CONNECTED)
+
+        if (effectiveLiveMode == LiveVoiceMode.ON_DEVICE_NANO) {
+            if (app.audioPlayer.playbackState.value.isPlaying) {
+                app.audioPlayer.stop()
+            }
+            resumePhoneMicAfterLive = app.bleManager.pausePhoneMicForLive()
+            app.transcriber.finalizeNow()
+            app.transcriber.setPaused(true)
+            app.bleManager.setHardwarePaused(false)
+
+            val recent = app.database.transcriptDao().getRecent(limit = 5)
+            val openTodos = app.database.todoDao().getAllNow().filter { !it.isDone }.take(6)
+            val nanoContextBlock = buildString {
+                append("\n\nRespond in natural spoken prose only (1 to 3 concise sentences). Never use markdown, bullet symbols, or asterisks.")
+                append("\n\n")
+                append(McpTimeZoneLocalizer.formatCurrentLocalContext())
+                if (recent.isNotEmpty()) {
+                    append("\n\nRecent recorded notes:\n")
+                    recent.forEach { item ->
+                        val summaryOrText = item.summary ?: item.transcript.take(180)
+                        append("- [${item.category}] ${item.title ?: "Note"}: $summaryOrText\n")
+                    }
+                }
+                if (openTodos.isNotEmpty()) {
+                    append("\n\nOpen to-do items:\n")
+                    openTodos.forEach { todo ->
+                        append("- ${todo.text}\n")
+                    }
+                }
+            }
+
+            app.liveSession.startOnDevice(
+                systemInstruction = settings.systemPrompt + nanoContextBlock,
+                usePendantMic = usePendantMic,
+                preferCarAudio = isCarConnected,
+                onIdleTimeout = {
+                    serviceScope.launch {
+                        if (app.liveSession.isActive()) {
+                            toggleGeminiLiveSession()
+                        }
+                    }
+                }
+            )
+            return
+        }
+
         if (settings.geminiApiKey.isBlank()) {
-            app.liveSession.start(
+            app.liveSession.startCloud(
                 apiKey = "",
                 model = settings.liveModel,
                 voiceName = settings.liveVoice,
@@ -392,8 +462,6 @@ class OmiForegroundService : Service() {
         if (app.audioPlayer.playbackState.value.isPlaying) {
             app.audioPlayer.stop()
         }
-
-        val isCarConnected = HarkenizerAutoService.isConnectedToCar(app)
 
         // Release built-in phone mic if active so Gemini Live can capture with AEC cleanly
         resumePhoneMicAfterLive = app.bleManager.pausePhoneMicForLive()
@@ -467,13 +535,7 @@ class OmiForegroundService : Service() {
             }
         }
 
-        val usePendantMic = !isCarConnected &&
-            settings.usePendantMicForLive &&
-            !app.bleManager.isUsingPhoneMic.value &&
-            (app.bleManager.connectionState.value == BleConnectionState.STREAMING ||
-                app.bleManager.connectionState.value == BleConnectionState.CONNECTED)
-
-        app.liveSession.start(
+        app.liveSession.startCloud(
             apiKey = settings.geminiApiKey,
             model = settings.liveModel,
             voiceName = settings.liveVoice,

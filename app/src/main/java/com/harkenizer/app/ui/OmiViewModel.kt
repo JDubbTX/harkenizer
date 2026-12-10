@@ -19,6 +19,7 @@ import com.harkenizer.app.data.DigestEntity
 import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.DigestPeriodType
 import com.harkenizer.app.data.GeminiUsageSnapshot
+import com.harkenizer.app.data.LiveVoiceMode
 import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.RecordingStorageItem
 import com.harkenizer.app.data.RecordingStorageSummary
@@ -32,6 +33,7 @@ import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.gemini.LiveChatTurn
 import com.harkenizer.app.gemini.LiveSessionState
+import com.harkenizer.app.gemini.LiveVoiceBackend
 import com.harkenizer.app.gemini.NanoStatus
 import com.harkenizer.app.gemini.VoicePreviewState
 import com.harkenizer.app.integrations.DirectIntegrationsState
@@ -151,6 +153,8 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
     val liveSessionState: StateFlow<LiveSessionState> = app.liveSession.state
     val liveTurns: StateFlow<List<LiveChatTurn>> = app.liveSession.turns
     val liveError: StateFlow<String?> = app.liveSession.errorMessage
+    val liveVoiceBackend: StateFlow<LiveVoiceBackend> = app.liveSession.activeBackend
+    val liveStatusDetail: StateFlow<String?> = app.liveSession.statusDetail
     val voicePreviewState: StateFlow<VoicePreviewState> = app.voicePreviewer.state
     val playbackState: StateFlow<PlaybackState> = app.audioPlayer.playbackState
 
@@ -927,6 +931,10 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setProcessingMode(mode: ProcessingMode) {
         viewModelScope.launch { app.settingsRepository.setProcessingMode(mode) }
+    }
+
+    fun setLiveVoiceMode(mode: LiveVoiceMode) {
+        viewModelScope.launch { app.settingsRepository.setLiveVoiceMode(mode) }
     }
 
     fun setAutoSummarySchedule(schedule: AutoSummarySchedule) {

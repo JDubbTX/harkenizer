@@ -5,8 +5,12 @@ import android.util.Log
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
 import com.google.mlkit.genai.common.audio.AudioSource
+import com.google.mlkit.genai.prompt.Content
+import com.google.mlkit.genai.prompt.Feature
+import com.google.mlkit.genai.prompt.GenerateContentRequest
 import com.google.mlkit.genai.prompt.Generation
 import com.google.mlkit.genai.prompt.GenerativeModel
+import com.google.mlkit.genai.prompt.SystemInstruction
 import com.google.mlkit.genai.prompt.TextPart
 import com.google.mlkit.genai.prompt.generateContentRequest
 import com.google.mlkit.genai.speechrecognition.SpeechRecognition
@@ -21,9 +25,12 @@ import com.harkenizer.app.data.TodoGenerationLevel
 import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -56,6 +63,14 @@ class GeminiNanoEngine(
 
     val isNanoSupported: Boolean
         get() = when (_promptStatus.value) {
+            is NanoStatus.Available,
+            is NanoStatus.Downloadable,
+            is NanoStatus.Downloading -> true
+            else -> false
+        }
+
+    val isSpeechSupported: Boolean
+        get() = when (_speechStatus.value) {
             is NanoStatus.Available,
             is NanoStatus.Downloadable,
             is NanoStatus.Downloading -> true
@@ -203,6 +218,108 @@ class GeminiNanoEngine(
             Result.failure(e)
         }
     }
+
+    suspend fun warmupPromptModel(): Result<Unit> = withContext(Dispatchers.IO) {
+        val ready = ensurePromptModelReady()
+        if (ready.isFailure) return@withContext ready
+        runCatching { getOrCreatePromptClient()?.warmup() }
+            .onFailure { Log.d(TAG, "Gemini Nano warmup skipped/failed: ${it.message}") }
+        Result.success(Unit)
+    }
+
+    fun createStreamingSpeechClient(useAdvancedMode: Boolean = true): SpeechRecognizer? {
+        return runCatching {
+            val options = speechRecognizerOptions {
+                locale = Locale.getDefault()
+                preferredMode = if (useAdvancedMode) {
+                    SpeechRecognizerOptions.Mode.MODE_ADVANCED
+                } else {
+                    SpeechRecognizerOptions.Mode.MODE_BASIC
+                }
+            }
+            SpeechRecognition.getClient(options)
+        }.onFailure {
+            Log.w(TAG, "Unable to create streaming ML Kit SpeechRecognizer: ${it.message}")
+        }.getOrNull()
+    }
+
+    fun streamVoiceReply(
+        systemInstruction: String,
+        history: List<LiveChatTurn>,
+        userMessage: String
+    ): Flow<String> = flow {
+        ensurePromptModelReady().getOrThrow()
+        val model = getOrCreatePromptClient()
+            ?: throw IllegalStateException("Gemini Nano client unavailable")
+
+        val cleanUser = userMessage.trim()
+        if (cleanUser.isEmpty()) return@flow
+
+        val supportsSystemPrompt = runCatching {
+            Feature.SYSTEM_PROMPT in model.getAvailableFeatures()
+        }.getOrDefault(false)
+        var emittedAny = false
+
+        if (supportsSystemPrompt) {
+            val boundedSystem = systemInstruction.trim().take(MAX_NANO_VOICE_SYSTEM_CHARS)
+            val contents = buildList {
+                history.takeLast(6).forEach { turn ->
+                    val text = turn.text.trim()
+                    if (text.isNotEmpty()) {
+                        val role = if (turn.isUser) Content.Role.USER else Content.Role.MODEL
+                        add(Content.Builder().role(role).text(text).build())
+                    }
+                }
+                add(Content.Builder().role(Content.Role.USER).text(cleanUser).build())
+            }
+            val request = GenerateContentRequest.Builder(contents).apply {
+                if (boundedSystem.isNotEmpty()) {
+                    this.systemInstruction = SystemInstruction(boundedSystem)
+                }
+                temperature = 0.5f
+                maxOutputTokens = 256
+                enableThinking = false
+            }.build()
+
+            val accumulated = StringBuilder()
+            try {
+                model.generateContentStream(request).collect { response ->
+                    val chunk = response.candidates.firstOrNull()?.text.orEmpty()
+                    val delta = NanoVoiceTextHelper.extractStreamDelta(accumulated.toString(), chunk)
+                    if (delta.isNotEmpty()) {
+                        accumulated.append(delta)
+                        if (delta.isNotBlank()) emittedAny = true
+                        emit(delta)
+                    }
+                }
+                if (emittedAny) return@flow
+            } catch (e: Exception) {
+                if (emittedAny) throw e
+                Log.w(TAG, "Multi-turn Nano stream failed; falling back to single prompt: ${e.message}")
+            }
+        }
+
+        val fallbackPrompt = NanoVoiceTextHelper.buildVoiceConversationPrompt(
+            systemInstruction = systemInstruction,
+            history = history,
+            userMessage = cleanUser
+        )
+        val fallbackRequest = GenerateContentRequest.Builder(TextPart(fallbackPrompt)).apply {
+            temperature = 0.5f
+            maxOutputTokens = 256
+            enableThinking = false
+        }.build()
+
+        val accumulated = StringBuilder()
+        model.generateContentStream(fallbackRequest).collect { response ->
+            val chunk = response.candidates.firstOrNull()?.text.orEmpty()
+            val delta = NanoVoiceTextHelper.extractStreamDelta(accumulated.toString(), chunk)
+            if (delta.isNotEmpty()) {
+                accumulated.append(delta)
+                emit(delta)
+            }
+        }
+    }.flowOn(Dispatchers.IO)
 
     suspend fun summarizeTranscript(
         transcript: String,
@@ -474,5 +591,6 @@ class GeminiNanoEngine(
         private const val TAG = "GeminiNanoEngine"
         private const val MAX_NANO_TRANSCRIPT_CHARS = 7_500
         private const val MAX_NANO_DIGEST_CHARS = 7_500
+        private const val MAX_NANO_VOICE_SYSTEM_CHARS = 2_400
     }
 }

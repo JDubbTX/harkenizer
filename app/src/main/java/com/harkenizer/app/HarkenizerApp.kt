@@ -12,6 +12,8 @@ import com.harkenizer.app.gemini.GeminiLiveSession
 import com.harkenizer.app.gemini.GeminiNanoEngine
 import com.harkenizer.app.gemini.GeminiSummarizer
 import com.harkenizer.app.gemini.GeminiVoicePreviewer
+import com.harkenizer.app.gemini.LiveVoiceController
+import com.harkenizer.app.gemini.NanoLiveVoiceSession
 import com.harkenizer.app.integrations.DirectCloudTools
 import com.harkenizer.app.integrations.DirectIntegrationsRepository
 import com.harkenizer.app.integrations.DirectOAuthManager
@@ -46,7 +48,7 @@ class HarkenizerApp : Application() {
         private set
     lateinit var nanoEngine: GeminiNanoEngine
         private set
-    lateinit var liveSession: GeminiLiveSession
+    lateinit var liveSession: LiveVoiceController
         private set
     lateinit var voicePreviewer: GeminiVoicePreviewer
         private set
@@ -80,7 +82,10 @@ class HarkenizerApp : Application() {
         transcriber = AlwaysOnTranscriber(wavRecorder)
         summarizer = GeminiSummarizer()
         nanoEngine = GeminiNanoEngine(this, summarizer)
-        liveSession = GeminiLiveSession(this)
+        liveSession = LiveVoiceController(
+            cloudSession = GeminiLiveSession(this),
+            nanoSession = NanoLiveVoiceSession(this, nanoEngine, transcriber)
+        )
         voicePreviewer = GeminiVoicePreviewer(this)
         mcpRepository = McpRepository(this)
         mcpOAuthManager = McpOAuthManager(mcpRepository)

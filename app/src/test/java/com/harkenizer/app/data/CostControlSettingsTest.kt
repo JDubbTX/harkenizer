@@ -74,5 +74,7 @@ class CostControlSettingsTest {
         assertEquals(0.75 to 3.75, UsageTracker.summaryRatePerMillion("gemini-3.8-flash"))
         assertEquals(0.30 to 1.20, UsageTracker.summaryRatePerMillion("gemini-3.5-flash-lite"))
         assertEquals(1.25 to 10.00, UsageTracker.summaryRatePerMillion("gemini-3.8-pro"))
+        assertEquals(0.75 to 3.75, UsageTracker.summaryRatePerMillion("gemini-4-hydrogen"))
+        assertEquals(1.25 to 10.00, UsageTracker.summaryRatePerMillion("gemini-4-carbon"))
     }
 }

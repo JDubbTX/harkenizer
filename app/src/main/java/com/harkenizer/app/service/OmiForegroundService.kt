@@ -783,13 +783,13 @@ class OmiForegroundService : Service() {
                 return
             }
 
-            // LOW_COST_CLOUD: text-only batched requests (up to 8 recordings per API call)
+            // LOW_COST_CLOUD: text-only batched requests (up to 4 recordings per API call to avoid timeouts)
             if (settings.geminiApiKey.isBlank()) {
                 queued.forEach { dao.updateStatus(it.id, SummaryStatus.NO_API_KEY, "Add Gemini API key in Settings") }
                 return
             }
 
-            for (chunk in queued.chunked(8)) {
+            for (chunk in queued.chunked(4)) {
                 val locked = chunk.filter { inFlightSummaryIds.add(it.id) }
                 if (locked.isEmpty()) continue
                 try {

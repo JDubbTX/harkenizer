@@ -153,6 +153,10 @@ fun SettingsScreen(
     val nanoPromptStatus by viewModel.nanoPromptStatus.collectAsStateWithLifecycle()
     val nanoSpeechStatus by viewModel.nanoSpeechStatus.collectAsStateWithLifecycle()
     val queuedSummaryCount by viewModel.queuedSummaryCount.collectAsStateWithLifecycle()
+    val availableSummaryModels by viewModel.availableSummaryModels.collectAsStateWithLifecycle()
+    val availableLiveModels by viewModel.availableLiveModels.collectAsStateWithLifecycle()
+    val isRefreshingModels by viewModel.isRefreshingModels.collectAsStateWithLifecycle()
+    val modelsRefreshNote by viewModel.modelsRefreshNote.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var apiKeyDraft by remember { mutableStateOf(settings.geminiApiKey) }
@@ -218,6 +222,9 @@ fun SettingsScreen(
     LaunchedEffect(settings.geminiApiKey) {
         if (apiKeyDraft.isBlank() && settings.geminiApiKey.isNotBlank()) {
             apiKeyDraft = settings.geminiApiKey
+        }
+        if (settings.geminiApiKey.isNotBlank()) {
+            viewModel.refreshAvailableModels()
         }
     }
     LaunchedEffect(apiKeyTestState) {
@@ -742,9 +749,42 @@ fun SettingsScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
 
-                Text("Summarization Model", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AppSettings.AVAILABLE_SUMMARY_MODELS.forEach { model ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Summarization Model",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (settings.geminiApiKey.isNotBlank()) {
+                        TextButton(
+                            onClick = { viewModel.refreshAvailableModels() },
+                            enabled = !isRefreshingModels
+                        ) {
+                            if (isRefreshingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Refreshing...")
+                            } else {
+                                Text("Refresh")
+                            }
+                        }
+                    }
+                }
+                val summaryModelOptions = remember(availableSummaryModels, settings.summaryModel) {
+                    (availableSummaryModels + settings.summaryModel).filter { it.isNotBlank() }.distinct()
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    summaryModelOptions.forEach { model ->
                         FilterChip(
                             selected = settings.summaryModel == model,
                             onClick = { viewModel.setSummaryModel(model) },
@@ -752,12 +792,25 @@ fun SettingsScreen(
                         )
                     }
                 }
+                if (!modelsRefreshNote.isNullOrBlank()) {
+                    Text(
+                        text = modelsRefreshNote.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
 
                 Text("Gemini Live 2-Way Voice Model", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AppSettings.AVAILABLE_LIVE_MODELS.forEach { model ->
+                val liveModelOptions = remember(availableLiveModels, settings.liveModel) {
+                    (availableLiveModels + settings.liveModel).filter { it.isNotBlank() }.distinct()
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    liveModelOptions.forEach { model ->
                         FilterChip(
                             selected = settings.liveModel == model,
                             onClick = { viewModel.setLiveModel(model) },

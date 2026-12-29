@@ -35,4 +35,13 @@ class GeminiErrorClassifierTest {
         val ex = GeminiSummarizer.classifyApiError(429, raw, "gemini-3.8-flash")
         assertTrue(ex is RetryableGeminiException)
     }
+
+    @Test
+    fun modelNotFoundIsNotRetriedAndReturnsClearException() {
+        val raw = "models/gemini-3.8-pro is not found for API version v1beta, or is not supported for generateContent."
+        val ex = GeminiSummarizer.classifyApiError(404, raw, "gemini-3.8-pro")
+        assertTrue(ex is ModelNotFoundGeminiException)
+        assertFalse(ex is RetryableGeminiException)
+        assertTrue(ex.message.orEmpty().contains("gemini-3.8-pro"))
+    }
 }

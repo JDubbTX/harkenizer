@@ -173,6 +173,18 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
     private val _apiKeyTestState = MutableStateFlow<ApiKeyTestState>(ApiKeyTestState.Idle)
     val apiKeyTestState: StateFlow<ApiKeyTestState> = _apiKeyTestState.asStateFlow()
 
+    private val _availableSummaryModels = MutableStateFlow(AppSettings.AVAILABLE_SUMMARY_MODELS)
+    val availableSummaryModels: StateFlow<List<String>> = _availableSummaryModels.asStateFlow()
+
+    private val _availableLiveModels = MutableStateFlow(AppSettings.AVAILABLE_LIVE_MODELS)
+    val availableLiveModels: StateFlow<List<String>> = _availableLiveModels.asStateFlow()
+
+    private val _isRefreshingModels = MutableStateFlow(false)
+    val isRefreshingModels: StateFlow<Boolean> = _isRefreshingModels.asStateFlow()
+
+    private val _modelsRefreshNote = MutableStateFlow<String?>(null)
+    val modelsRefreshNote: StateFlow<String?> = _modelsRefreshNote.asStateFlow()
+
     private val _importStatus = MutableStateFlow<AudioImportStatus>(AudioImportStatus.Idle)
     val importStatus: StateFlow<AudioImportStatus> = _importStatus.asStateFlow()
 
@@ -566,9 +578,49 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         _apiKeyTestState.value = ApiKeyTestState.Testing
         val res = app.summarizer.verifyApiKey(trimmed)
         _apiKeyTestState.value = res.fold(
-            onSuccess = { ApiKeyTestState.Valid },
+            onSuccess = {
+                refreshAvailableModels(trimmed)
+                ApiKeyTestState.Valid
+            },
             onFailure = { ApiKeyTestState.Invalid(it.message ?: "Could not verify key") }
         )
+    }
+
+    fun refreshAvailableModels(explicitApiKey: String? = null) {
+        if (_isRefreshingModels.value) return
+        viewModelScope.launch {
+            val key = (explicitApiKey ?: app.settingsRepository.getSettings().geminiApiKey).trim()
+            if (key.isBlank()) {
+                _availableSummaryModels.value = AppSettings.AVAILABLE_SUMMARY_MODELS
+                _availableLiveModels.value = AppSettings.AVAILABLE_LIVE_MODELS
+                _modelsRefreshNote.value = null
+                return@launch
+            }
+            _isRefreshingModels.value = true
+            try {
+                val res = app.summarizer.fetchAvailableModels(key)
+                res.onSuccess { discovered ->
+                    val summaryList = if (discovered.summaryModels.isNotEmpty()) {
+                        discovered.summaryModels
+                    } else {
+                        AppSettings.AVAILABLE_SUMMARY_MODELS
+                    }
+                    val liveList = if (discovered.liveModels.isNotEmpty()) {
+                        discovered.liveModels
+                    } else {
+                        AppSettings.AVAILABLE_LIVE_MODELS
+                    }
+                    _availableSummaryModels.value = summaryList
+                    _availableLiveModels.value = liveList
+                    _modelsRefreshNote.value =
+                        "Loaded ${summaryList.size} summary & ${liveList.size} live models from your API key"
+                }.onFailure { err ->
+                    _modelsRefreshNote.value = err.message ?: "Could not load models from API"
+                }
+            } finally {
+                _isRefreshingModels.value = false
+            }
+        }
     }
 
     fun resetApiKeyTestState() {

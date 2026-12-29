@@ -19,6 +19,7 @@ import com.harkenizer.app.data.DigestEntity
 import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.DigestPeriodType
 import com.harkenizer.app.data.GeminiUsageSnapshot
+import com.harkenizer.app.data.HighAccuracySttModel
 import com.harkenizer.app.data.LiveVoiceMode
 import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.RecordingStorageItem
@@ -41,6 +42,7 @@ import com.harkenizer.app.mcp.McpAuthType
 import com.harkenizer.app.mcp.McpServerConfig
 import com.harkenizer.app.service.OmiForegroundService
 import com.harkenizer.app.stt.ModelStatus
+import com.harkenizer.app.stt.OfflineModelStatus
 import com.harkenizer.app.voice.SpeakerSegment
 import com.harkenizer.app.voice.VoiceAudioUtils
 import com.harkenizer.app.voice.VoiceProfile
@@ -137,6 +139,8 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
     val micPreference: StateFlow<MicInputPreference> = app.bleManager.micPreference
 
     val modelStatus: StateFlow<ModelStatus> = app.modelDownloadManager.status
+    val highAccuracySttStatuses: StateFlow<Map<HighAccuracySttModel, OfflineModelStatus>> =
+        app.highAccuracyStt.statuses
     val sttReady: StateFlow<Boolean> = app.transcriber.isInitialized
     val liveTranscript: StateFlow<String> = app.transcriber.liveTranscript
     val nanoPromptStatus: StateFlow<NanoStatus> = app.nanoEngine.promptStatus
@@ -172,6 +176,9 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _apiKeyTestState = MutableStateFlow<ApiKeyTestState>(ApiKeyTestState.Idle)
     val apiKeyTestState: StateFlow<ApiKeyTestState> = _apiKeyTestState.asStateFlow()
+
+    private val _groqApiKeyTestState = MutableStateFlow<ApiKeyTestState>(ApiKeyTestState.Idle)
+    val groqApiKeyTestState: StateFlow<ApiKeyTestState> = _groqApiKeyTestState.asStateFlow()
 
     private val _availableSummaryModels = MutableStateFlow(AppSettings.AVAILABLE_SUMMARY_MODELS)
     val availableSummaryModels: StateFlow<List<String>> = _availableSummaryModels.asStateFlow()
@@ -367,6 +374,22 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         app.modelDownloadManager.deleteModel()
     }
 
+    fun setHighAccuracySttModel(model: HighAccuracySttModel) {
+        viewModelScope.launch {
+            app.settingsRepository.setHighAccuracySttModel(model)
+        }
+    }
+
+    fun downloadHighAccuracySttModel(model: HighAccuracySttModel) {
+        viewModelScope.launch {
+            app.highAccuracyStt.downloadModel(model)
+        }
+    }
+
+    fun deleteHighAccuracySttModel(model: HighAccuracySttModel) {
+        app.highAccuracyStt.deleteModel(model)
+    }
+
     fun toggleGeminiLive() {
         OmiForegroundService.toggleGeminiLive(app)
     }
@@ -393,6 +416,14 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun retranscribeWithNano(transcriptId: Long) {
         OmiForegroundService.retranscribeWithNano(app, transcriptId)
+    }
+
+    fun retranscribeWithLocalHighAccuracy(transcriptId: Long) {
+        OmiForegroundService.retranscribeWithLocalHighAccuracy(app, transcriptId)
+    }
+
+    fun retranscribeWithGroq(transcriptId: Long) {
+        OmiForegroundService.retranscribeWithGroq(app, transcriptId)
     }
 
     fun downloadGeminiNano() {
@@ -491,8 +522,19 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
             _openRecordingsTrigger.value += 1
         }
         viewModelScope.launch {
-            // Ensure local STT model is initialized if already downloaded
-            if (!app.transcriber.isInitialized.value) {
+            val currentSettings = app.settingsRepository.getSettings()
+            val useGroq = currentSettings.highAccuracySttModel == HighAccuracySttModel.GROQ_WHISPER_TURBO &&
+                currentSettings.groqApiKey.isNotBlank()
+            val hdModel = if (useGroq) {
+                null
+            } else {
+                currentSettings.highAccuracySttModel
+                    .takeIf { it != HighAccuracySttModel.NONE && !it.isCloud && app.highAccuracyStt.isInstalled(it) }
+                    ?: app.highAccuracyStt.firstInstalledModel()
+            }
+
+            // Ensure local streaming STT model is initialized if already downloaded
+            if (!useGroq && hdModel == null && !app.transcriber.isInitialized.value) {
                 val paths = app.modelDownloadManager.getReadyPaths()
                 if (paths != null) {
                     app.transcriber.initialize(paths)
@@ -500,9 +542,9 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            if (!app.transcriber.isInitialized.value) {
+            if (!useGroq && hdModel == null && !app.transcriber.isInitialized.value) {
                 _importStatus.value = AudioImportStatus.Error(
-                    "Please download the on-device speech model on the Live tab before importing recordings."
+                    "Please download a speech model or add a free Groq API key in Settings before importing recordings."
                 )
                 return@launch
             }
@@ -518,10 +560,25 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
                 decodedRes.onFailure { err ->
                     lastError = err.message ?: "Failed to decode audio file"
                 }.onSuccess { decoded ->
+                    val engineLabel = when {
+                        useGroq -> "Groq Whisper"
+                        hdModel != null -> hdModel.shortLabel
+                        else -> "on-device model"
+                    }
                     _importStatus.value = AudioImportStatus.Importing(
-                        "${prefix}Transcribing \"${decoded.displayName}\" (${decoded.durationSeconds}s)..."
+                        "${prefix}Transcribing \"${decoded.displayName}\" with $engineLabel (${decoded.durationSeconds}s)..."
                     )
-                    val sttRes = app.transcriber.transcribeImportedPcm(decoded.pcm16kMono)
+                    val sttRes = when {
+                        useGroq -> app.groqTranscriber.transcribePcm16k(
+                            decoded.pcm16kMono,
+                            currentSettings.groqApiKey
+                        )
+                        hdModel != null -> app.highAccuracyStt.transcribePcm16k(
+                            decoded.pcm16kMono,
+                            hdModel
+                        )
+                        else -> app.transcriber.transcribeImportedPcm(decoded.pcm16kMono)
+                    }
                     sttRes.onFailure { err ->
                         lastError = err.message ?: "Could not transcribe audio"
                         // Keep the recording saved even if no speech was recognized so user can still listen
@@ -583,6 +640,21 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
                 ApiKeyTestState.Valid
             },
             onFailure = { ApiKeyTestState.Invalid(it.message ?: "Could not verify key") }
+        )
+    }
+
+    fun saveAndVerifyGroqApiKey(key: String) = viewModelScope.launch {
+        val trimmed = key.trim()
+        app.settingsRepository.setGroqApiKey(trimmed)
+        if (trimmed.isBlank()) {
+            _groqApiKeyTestState.value = ApiKeyTestState.Idle
+            return@launch
+        }
+        _groqApiKeyTestState.value = ApiKeyTestState.Testing
+        val res = app.groqTranscriber.verifyApiKey(trimmed)
+        _groqApiKeyTestState.value = res.fold(
+            onSuccess = { ApiKeyTestState.Valid },
+            onFailure = { ApiKeyTestState.Invalid(it.message ?: "Could not verify Groq key") }
         )
     }
 

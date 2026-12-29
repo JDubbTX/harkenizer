@@ -71,6 +71,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -100,6 +101,7 @@ import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.data.AppSettings
 import com.harkenizer.app.data.AutoSummarySchedule
 import com.harkenizer.app.data.ColorTheme
+import com.harkenizer.app.data.HighAccuracySttModel
 import com.harkenizer.app.data.LiveVoiceMode
 import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.RecordingStorageItem
@@ -117,6 +119,7 @@ import com.harkenizer.app.gemini.VoicePreviewState
 import com.harkenizer.app.integrations.DeviceIntegrationTools
 import com.harkenizer.app.integrations.SyncedCalendarInfo
 import com.harkenizer.app.stt.ModelStatus
+import com.harkenizer.app.stt.OfflineModelStatus
 import com.harkenizer.app.ui.settings.AddMcpServerDialog
 import com.harkenizer.app.ui.settings.ConnectorsSectionContent
 import com.harkenizer.app.ui.settings.McpServerRow
@@ -138,6 +141,8 @@ fun SettingsScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val usage by viewModel.usage.collectAsStateWithLifecycle()
     val modelStatus by viewModel.modelStatus.collectAsStateWithLifecycle()
+    val highAccuracyStatuses by viewModel.highAccuracySttStatuses.collectAsStateWithLifecycle()
+    val groqApiKeyTestState by viewModel.groqApiKeyTestState.collectAsStateWithLifecycle()
     val serviceRunning by viewModel.serviceRunning.collectAsStateWithLifecycle()
     val apiKeyTestState by viewModel.apiKeyTestState.collectAsStateWithLifecycle()
     val voicePreviewState by viewModel.voicePreviewState.collectAsStateWithLifecycle()
@@ -162,6 +167,8 @@ fun SettingsScreen(
 
     var apiKeyDraft by remember { mutableStateOf(settings.geminiApiKey) }
     var showApiKey by remember { mutableStateOf(false) }
+    var groqKeyDraft by remember { mutableStateOf(settings.groqApiKey) }
+    var showGroqKey by remember { mutableStateOf(false) }
     var showSetupSteps by remember { mutableStateOf(settings.geminiApiKey.isBlank()) }
     var promptDraft by remember { mutableStateOf(settings.systemPrompt) }
     var showAddMcpDialog by remember { mutableStateOf(false) }
@@ -226,6 +233,11 @@ fun SettingsScreen(
         }
         if (settings.geminiApiKey.isNotBlank()) {
             viewModel.refreshAvailableModels()
+        }
+    }
+    LaunchedEffect(settings.groqApiKey) {
+        if (groqKeyDraft.isBlank() && settings.groqApiKey.isNotBlank()) {
+            groqKeyDraft = settings.groqApiKey
         }
     }
     LaunchedEffect(apiKeyTestState) {
@@ -1488,12 +1500,28 @@ fun SettingsScreen(
 
         // 4. On-Device STT Model Management
         item {
-            val sttSubtitle = when (modelStatus) {
-                is ModelStatus.Ready -> "Installed & ready offline"
-                is ModelStatus.Downloading -> "Downloading..."
-                is ModelStatus.Extracting -> "Extracting..."
-                is ModelStatus.Error -> "Download error"
-                is ModelStatus.NotDownloaded -> "Not downloaded"
+            val selectedHd = settings.highAccuracySttModel
+            val selectedHdStatus = if (selectedHd == HighAccuracySttModel.NONE || selectedHd.isCloud) {
+                null
+            } else {
+                highAccuracyStatuses[selectedHd] ?: OfflineModelStatus.NotDownloaded
+            }
+            val sttSubtitle = when {
+                selectedHd == HighAccuracySttModel.GROQ_WHISPER_TURBO && settings.groqApiKey.isNotBlank() ->
+                    "Live Zipformer + Groq Free ready"
+                selectedHd == HighAccuracySttModel.GROQ_WHISPER_TURBO ->
+                    "Live Zipformer + Groq Free (add key)"
+                selectedHd != HighAccuracySttModel.NONE && selectedHdStatus is OfflineModelStatus.Ready ->
+                    "Live Zipformer + ${selectedHd.shortLabel} HD ready"
+                selectedHd != HighAccuracySttModel.NONE && selectedHdStatus is OfflineModelStatus.Downloading ->
+                    "Downloading ${selectedHd.shortLabel}..."
+                selectedHd != HighAccuracySttModel.NONE && selectedHdStatus is OfflineModelStatus.Extracting ->
+                    "Extracting ${selectedHd.shortLabel}..."
+                modelStatus is ModelStatus.Ready -> "Live Zipformer ready"
+                modelStatus is ModelStatus.Downloading -> "Downloading..."
+                modelStatus is ModelStatus.Extracting -> "Extracting..."
+                modelStatus is ModelStatus.Error -> "Download error"
+                else -> "Not downloaded"
             }
             SettingsSectionCard(
                 title = "On-Device Speech Model",
@@ -1502,8 +1530,13 @@ fun SettingsScreen(
                 expanded = "stt_model" in expandedSections,
                 onToggle = { toggleSection("stt_model") }
             ) {
+                Text(
+                    text = "Live Captions (Streaming Zipformer)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
                 val statusLabel = when (modelStatus) {
-                    is ModelStatus.Ready -> "Installed & ready for offline always-on transcription"
+                    is ModelStatus.Ready -> "Installed & ready for fast real-time captions"
                     is ModelStatus.Downloading -> "Downloading..."
                     is ModelStatus.Extracting -> "Extracting..."
                     is ModelStatus.Error -> "Error: ${(modelStatus as ModelStatus.Error).message}"
@@ -1519,14 +1552,194 @@ fun SettingsScreen(
                         onClick = { viewModel.deleteSttModel() },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Remove Local Model (~102 MB)")
+                        Text("Remove Live Model (~102 MB)")
                     }
                 } else {
                     Button(
                         onClick = { viewModel.downloadSttModel() },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Download English Model (~102 MB)")
+                        Text("Download Live Model (~102 MB)")
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                Text(
+                    text = "High-Accuracy Transcription (Free)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Refines saved recordings & imports for $0 after live capture ends, using offline Parakeet/Whisper or free Groq cloud Whisper.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    HighAccuracySttModel.entries.forEach { model ->
+                        FilterChip(
+                            selected = selectedHd == model,
+                            onClick = { viewModel.setHighAccuracySttModel(model) },
+                            label = { Text(model.shortLabel) }
+                        )
+                    }
+                }
+                Text(
+                    text = "${selectedHd.label} • ${selectedHd.description}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (selectedHd == HighAccuracySttModel.GROQ_WHISPER_TURBO) {
+                    OutlinedTextField(
+                        value = groqKeyDraft,
+                        onValueChange = { groqKeyDraft = it },
+                        label = { Text("Groq API Key (gsk_...)") },
+                        singleLine = true,
+                        visualTransformation = if (showGroqKey) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            Row {
+                                IconButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+                                        if (clip.isNotBlank()) {
+                                            groqKeyDraft = clip
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentPaste,
+                                        contentDescription = "Paste Groq key"
+                                    )
+                                }
+                                IconButton(onClick = { showGroqKey = !showGroqKey }) {
+                                    Icon(
+                                        imageVector = if (showGroqKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = if (showGroqKey) "Hide key" else "Show key"
+                                    )
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { viewModel.saveAndVerifyGroqApiKey(groqKeyDraft) },
+                            enabled = groqApiKeyTestState !is ApiKeyTestState.Testing,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                if (groqApiKeyTestState is ApiKeyTestState.Testing) {
+                                    "Verifying..."
+                                } else {
+                                    "Save & Verify"
+                                }
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { openUrl("https://console.groq.com/keys") },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Get Free Key")
+                        }
+                    }
+
+                    val groqStatusText = when (val st = groqApiKeyTestState) {
+                        is ApiKeyTestState.Testing -> "Checking key with Groq..."
+                        is ApiKeyTestState.Valid -> "Verified & ready for Whisper Large-v3 Turbo"
+                        is ApiKeyTestState.Invalid -> "Invalid: ${st.message}"
+                        ApiKeyTestState.Idle -> if (settings.groqApiKey.isNotBlank()) {
+                            "Key saved — tap Save & Verify to re-check"
+                        } else {
+                            "Not configured yet — paste a free key from console.groq.com/keys"
+                        }
+                    }
+                    val groqStatusColor = when (groqApiKeyTestState) {
+                        is ApiKeyTestState.Valid -> MaterialTheme.colorScheme.tertiary
+                        is ApiKeyTestState.Invalid -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Text(
+                        text = groqStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = groqStatusColor
+                    )
+                    Text(
+                        text = "Privacy: Groq uploads audio to Groq's cloud API for transcription. Choose Parakeet 0.6B or Whisper Small/Base for 100% offline processing.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else if (selectedHd != HighAccuracySttModel.NONE) {
+                    when (val st = selectedHdStatus ?: OfflineModelStatus.NotDownloaded) {
+                        is OfflineModelStatus.Ready -> {
+                            Text(
+                                text = "Installed (${"%.0f".format(st.sizeMb)} MB) — auto-refines recordings offline",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                            OutlinedButton(
+                                onClick = { viewModel.deleteHighAccuracySttModel(selectedHd) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Remove ${selectedHd.shortLabel} (${"%.0f".format(st.sizeMb)} MB)")
+                            }
+                        }
+                        is OfflineModelStatus.Downloading -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                LinearProgressIndicator(
+                                    progress = { st.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = "Downloading ${selectedHd.shortLabel}: ${"%.0f".format(st.downloadedMb)} / ${"%.0f".format(st.totalMb)} MB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        is OfflineModelStatus.Extracting -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Text(
+                                    text = "Extracting & optimizing ${selectedHd.shortLabel}...",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        is OfflineModelStatus.Error -> {
+                            Text(
+                                text = "Error: ${st.message}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            Button(
+                                onClick = { viewModel.downloadHighAccuracySttModel(selectedHd) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Retry Download (${selectedHd.sizeLabel})")
+                            }
+                        }
+                        OfflineModelStatus.NotDownloaded -> {
+                            Button(
+                                onClick = { viewModel.downloadHighAccuracySttModel(selectedHd) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Download ${selectedHd.shortLabel} (${selectedHd.sizeLabel})")
+                            }
+                        }
                     }
                 }
             }

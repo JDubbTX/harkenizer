@@ -210,6 +210,87 @@ enum class AutoSummarySchedule(
     }
 }
 
+enum class HighAccuracySttModel(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val sizeLabel: String,
+    val estimatedMb: Float,
+    val description: String,
+    val dirName: String,
+    val downloadUrl: String,
+    val maxChunkSeconds: Int,
+    val isWhisper: Boolean,
+    val isCloud: Boolean = false
+) {
+    NONE(
+        key = "none",
+        label = "Off (Live Zipformer Only)",
+        shortLabel = "Off",
+        sizeLabel = "0 MB",
+        estimatedMb = 0f,
+        description = "Keep only the fast live streaming transcript with no post-recording refinement.",
+        dirName = "",
+        downloadUrl = "",
+        maxChunkSeconds = 0,
+        isWhisper = false
+    ),
+    PARAKEET_TDT_V2(
+        key = "parakeet_tdt_v2",
+        label = "NVIDIA Parakeet-TDT 0.6B v2 (INT8)",
+        shortLabel = "Parakeet 0.6B",
+        sizeLabel = "~460 MB",
+        estimatedMb = 460f,
+        description = "Best accuracy & speed on Pixel. Auto-punctuated English transcription after each recording.",
+        dirName = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
+        maxChunkSeconds = 90,
+        isWhisper = false
+    ),
+    WHISPER_SMALL_EN(
+        key = "whisper_small_en",
+        label = "OpenAI Whisper Small EN (INT8)",
+        shortLabel = "Whisper Small",
+        sizeLabel = "~606 MB dl",
+        estimatedMb = 606f,
+        description = "Strong English accuracy in background noise. Downloads ~606 MB and prunes duplicates to INT8.",
+        dirName = "sherpa-onnx-whisper-small.en",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-small.en.tar.bz2",
+        maxChunkSeconds = 28,
+        isWhisper = true
+    ),
+    WHISPER_BASE_EN(
+        key = "whisper_base_en",
+        label = "OpenAI Whisper Base EN (INT8)",
+        shortLabel = "Whisper Base",
+        sizeLabel = "~199 MB dl",
+        estimatedMb = 199f,
+        description = "Lighter Whisper option that saves storage and runs faster with better accuracy than Zipformer.",
+        dirName = "sherpa-onnx-whisper-base.en",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-base.en.tar.bz2",
+        maxChunkSeconds = 28,
+        isWhisper = true
+    ),
+    GROQ_WHISPER_TURBO(
+        key = "groq_whisper_turbo",
+        label = "Groq Whisper Large-v3 Turbo (Free Cloud)",
+        shortLabel = "Groq Free",
+        sizeLabel = "0 MB (Cloud)",
+        estimatedMb = 0f,
+        description = "Blazing-fast Whisper Large-v3 Turbo on Groq's free tier (~8 hrs/day free, 99+ languages). Sends audio to Groq; requires a free API key from console.groq.com.",
+        dirName = "",
+        downloadUrl = "",
+        maxChunkSeconds = 600,
+        isWhisper = true,
+        isCloud = true
+    );
+
+    companion object {
+        fun fromKey(key: String?): HighAccuracySttModel =
+            entries.firstOrNull { it.key == key } ?: PARAKEET_TDT_V2
+    }
+}
+
 data class AppSettings(
     val geminiApiKey: String = "",
     val summaryModel: String = DEFAULT_SUMMARY_MODEL,
@@ -237,7 +318,9 @@ data class AppSettings(
     val lastBatchSummaryRunMs: Long = 0L,
     val onlyCaptureRealConversations: Boolean = true,
     val minConversationWords: Int = 20,
-    val minConversationSeconds: Int = 10
+    val minConversationSeconds: Int = 10,
+    val highAccuracySttModel: HighAccuracySttModel = HighAccuracySttModel.PARAKEET_TDT_V2,
+    val groqApiKey: String = ""
 ) {
     companion object {
         const val DEFAULT_SUMMARY_MODEL = "gemini-3.5-flash-lite"
@@ -292,6 +375,8 @@ class SettingsRepository(private val context: Context) {
         val ONLY_CAPTURE_REAL_CONVERSATIONS = booleanPreferencesKey("only_capture_real_conversations")
         val MIN_CONVERSATION_WORDS = intPreferencesKey("min_conversation_words")
         val MIN_CONVERSATION_SECONDS = intPreferencesKey("min_conversation_seconds")
+        val HIGH_ACCURACY_STT_MODEL = stringPreferencesKey("high_accuracy_stt_model")
+        val GROQ_API_KEY = stringPreferencesKey("groq_api_key")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -332,7 +417,9 @@ class SettingsRepository(private val context: Context) {
             lastBatchSummaryRunMs = prefs[Keys.LAST_BATCH_SUMMARY_RUN_MS] ?: 0L,
             onlyCaptureRealConversations = prefs[Keys.ONLY_CAPTURE_REAL_CONVERSATIONS] ?: true,
             minConversationWords = prefs[Keys.MIN_CONVERSATION_WORDS] ?: 20,
-            minConversationSeconds = prefs[Keys.MIN_CONVERSATION_SECONDS] ?: 10
+            minConversationSeconds = prefs[Keys.MIN_CONVERSATION_SECONDS] ?: 10,
+            highAccuracySttModel = HighAccuracySttModel.fromKey(prefs[Keys.HIGH_ACCURACY_STT_MODEL]),
+            groqApiKey = prefs[Keys.GROQ_API_KEY] ?: ""
         )
     }
 
@@ -450,5 +537,13 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setMinConversationSeconds(seconds: Int) {
         context.dataStore.edit { it[Keys.MIN_CONVERSATION_SECONDS] = seconds.coerceIn(3, 60) }
+    }
+
+    suspend fun setHighAccuracySttModel(model: HighAccuracySttModel) {
+        context.dataStore.edit { it[Keys.HIGH_ACCURACY_STT_MODEL] = model.key }
+    }
+
+    suspend fun setGroqApiKey(key: String) {
+        context.dataStore.edit { it[Keys.GROQ_API_KEY] = key.trim() }
     }
 }

@@ -199,10 +199,10 @@ class UsageTracker(private val context: Context) {
         internal fun summaryRatePerMillion(model: String): Pair<Double, Double> {
             val lower = model.lowercase()
             return when {
-                lower.contains("pro") -> 1.25 to 10.00
+                lower.contains("pro") || lower.contains("carbon") || lower.contains("neon") -> 1.25 to 10.00
                 lower.contains("flash-lite") -> 0.30 to 1.20
                 lower.contains("2.0-flash") -> 0.10 to 0.40
-                else -> 0.75 to 3.75 // gemini-3.8-flash GCP list price ($0.75 in / $3.75 out)
+                else -> 0.75 to 3.75 // gemini-3.8-flash / gemini-4-hydrogen tier ($0.75 in / $3.75 out)
             }
         }
 

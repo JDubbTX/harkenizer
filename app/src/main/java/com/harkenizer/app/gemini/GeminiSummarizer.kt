@@ -2,6 +2,7 @@ package com.harkenizer.app.gemini
 
 import android.util.Base64
 import android.util.Log
+import com.harkenizer.app.data.AppSettings
 import com.harkenizer.app.data.DefaultCategories
 import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.DigestPeriodType
@@ -65,9 +66,16 @@ data class BatchSummaryResponse(
     val outputTokens: Int = 0
 )
 
+data class AvailableGeminiModels(
+    val summaryModels: List<String>,
+    val liveModels: List<String>
+)
+
 class RetryableGeminiException(message: String) : IllegalStateException(message)
 
 class QuotaExceededGeminiException(message: String) : IllegalStateException(message)
+
+class ModelNotFoundGeminiException(val model: String, message: String) : IllegalStateException(message)
 
 /**
  * Calls Google Gemini REST API to summarize, categorize, tag, assess substance,
@@ -77,9 +85,10 @@ class QuotaExceededGeminiException(message: String) : IllegalStateException(mess
 class GeminiSummarizer {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(150, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(180, TimeUnit.SECONDS)
         .build()
 
     /**
@@ -110,6 +119,30 @@ class GeminiSummarizer {
             }
         } catch (e: Exception) {
             Result.failure(IllegalStateException("Network error: ${e.message ?: "check internet connection"}"))
+        }
+    }
+
+    /**
+     * Fetches the live list of summary and Bidi/Live Gemini models enabled for [apiKey].
+     */
+    suspend fun fetchAvailableModels(apiKey: String): Result<AvailableGeminiModels> = withContext(Dispatchers.IO) {
+        val trimmed = apiKey.trim()
+        if (trimmed.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Gemini API key is not set"))
+        }
+        val url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=$trimmed"
+        val request = Request.Builder().url(url).get().build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val apiMsg = parseGeminiError(bodyStr) ?: "HTTP ${response.code}"
+                    return@withContext Result.failure(IllegalStateException("Could not load models: $apiMsg"))
+                }
+                Result.success(parseAvailableModelsJson(bodyStr))
+            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("Network error loading models: ${e.message ?: "check internet connection"}"))
         }
     }
 
@@ -294,6 +327,7 @@ class GeminiSummarizer {
         }
         partsArray.put(JSONObject().put("text", prompt))
 
+        val cleanModel = model.removePrefix("models/").ifBlank { AppSettings.DEFAULT_SUMMARY_MODEL }
         val payload = JSONObject().apply {
             put(
                 "contents",
@@ -304,16 +338,9 @@ class GeminiSummarizer {
                     }
                 )
             )
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("temperature", 0.2)
-                    put("responseMimeType", "application/json")
-                }
-            )
+            put("generationConfig", buildGenerationConfig(cleanModel, maxOutputTokens = 4096))
         }
 
-        val cleanModel = model.removePrefix("models/").ifBlank { "gemini-3.8-flash" }
         executeGenerateContent(payload, apiKey, cleanModel, "summarize").map { (text, inputTokens, outputTokens) ->
             parseSummaryJson(text, todoLevel.maxRecordingTodos).copy(
                 inputTokens = inputTokens,
@@ -386,6 +413,7 @@ class GeminiSummarizer {
             $corpusBuilder
         """.trimIndent()
 
+        val cleanModel = model.removePrefix("models/").ifBlank { AppSettings.DEFAULT_SUMMARY_MODEL }
         val payload = JSONObject().apply {
             put(
                 "contents",
@@ -396,16 +424,9 @@ class GeminiSummarizer {
                     }
                 )
             )
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("temperature", 0.2)
-                    put("responseMimeType", "application/json")
-                }
-            )
+            put("generationConfig", buildGenerationConfig(cleanModel, maxOutputTokens = 8192))
         }
 
-        val cleanModel = model.removePrefix("models/").ifBlank { "gemini-3.8-flash" }
         executeGenerateContent(payload, apiKey, cleanModel, "batch summarize").map { (text, inputTokens, outputTokens) ->
             val parsedMap = parseBatchSummaryJson(text, todoLevel.maxRecordingTodos)
             BatchSummaryResponse(
@@ -492,6 +513,7 @@ class GeminiSummarizer {
             $corpusBuilder
         """.trimIndent()
 
+        val cleanModel = model.removePrefix("models/").ifBlank { AppSettings.DEFAULT_SUMMARY_MODEL }
         val partsArray = JSONArray().put(JSONObject().put("text", prompt))
         val payload = JSONObject().apply {
             put(
@@ -503,16 +525,9 @@ class GeminiSummarizer {
                     }
                 )
             )
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("temperature", 0.2)
-                    put("responseMimeType", "application/json")
-                }
-            )
+            put("generationConfig", buildGenerationConfig(cleanModel, maxOutputTokens = 4096))
         }
 
-        val cleanModel = model.removePrefix("models/").ifBlank { "gemini-3.8-flash" }
         executeGenerateContent(payload, apiKey, cleanModel, "period digest").map { (text, inputTokens, outputTokens) ->
             parsePeriodDigestJson(
                 raw = text,
@@ -529,7 +544,9 @@ class GeminiSummarizer {
         payload: JSONObject,
         apiKey: String,
         cleanModel: String,
-        errorLabel: String
+        errorLabel: String,
+        allowFallback: Boolean = true,
+        allowStripThinking: Boolean = true
     ): Result<Triple<String, Int, Int>> {
         val url =
             "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
@@ -544,18 +561,51 @@ class GeminiSummarizer {
                 if (!response.isSuccessful) {
                     val apiMsg = parseGeminiError(bodyStr) ?: "HTTP ${response.code}"
                     Log.e(TAG, "Gemini $errorLabel failed (${response.code}): $apiMsg")
-                    return Result.failure(classifyApiError(response.code, apiMsg, cleanModel))
+
+                    // Retry once without thinkingConfig if this model rejects the parameter
+                    if (response.code == 400 &&
+                        allowStripThinking &&
+                        apiMsg.lowercase().contains("thinking") &&
+                        payload.optJSONObject("generationConfig")?.has("thinkingConfig") == true
+                    ) {
+                        val stripped = JSONObject(payload.toString())
+                        stripped.optJSONObject("generationConfig")?.remove("thinkingConfig")
+                        Log.w(TAG, "Retrying $errorLabel for $cleanModel without thinkingConfig")
+                        return executeGenerateContent(
+                            payload = stripped,
+                            apiKey = apiKey,
+                            cleanModel = cleanModel,
+                            errorLabel = errorLabel,
+                            allowFallback = allowFallback,
+                            allowStripThinking = false
+                        )
+                    }
+
+                    val classified = classifyApiError(response.code, apiMsg, cleanModel)
+                    if (classified is ModelNotFoundGeminiException &&
+                        allowFallback &&
+                        cleanModel != AppSettings.DEFAULT_SUMMARY_MODEL
+                    ) {
+                        val fallbackModel = AppSettings.DEFAULT_SUMMARY_MODEL
+                        Log.w(TAG, "Model '$cleanModel' not found; falling back once to '$fallbackModel'")
+                        val fallbackPayload = JSONObject(payload.toString())
+                        val maxTok = fallbackPayload.optJSONObject("generationConfig")
+                            ?.optInt("maxOutputTokens", 4096) ?: 4096
+                        fallbackPayload.put("generationConfig", buildGenerationConfig(fallbackModel, maxTok))
+                        return executeGenerateContent(
+                            payload = fallbackPayload,
+                            apiKey = apiKey,
+                            cleanModel = fallbackModel,
+                            errorLabel = errorLabel,
+                            allowFallback = false,
+                            allowStripThinking = true
+                        )
+                    }
+                    return Result.failure(classified)
                 }
 
                 val root = JSONObject(bodyStr)
-                val text = root.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    ?.trim()
-                    .orEmpty()
+                val text = extractResponseText(root)
 
                 if (text.isBlank()) {
                     return Result.failure(IllegalStateException("Gemini returned an empty response"))
@@ -568,6 +618,14 @@ class GeminiSummarizer {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Gemini $errorLabel exception", e)
+            val isTimeout = e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException
+            if (isTimeout) {
+                return Result.failure(
+                    RetryableGeminiException(
+                        "Request timed out waiting for $cleanModel. Try gemini-3.5-flash-lite in Settings for faster responses."
+                    )
+                )
+            }
             val isNetworkTransient = e is java.io.IOException
             Result.failure(if (isNetworkTransient) RetryableGeminiException(e.message ?: "Network error") else e)
         }
@@ -814,14 +872,134 @@ class GeminiSummarizer {
         private const val MAX_TOTAL_PROFILE_AUDIO_BYTES = 3L * 1024L * 1024L
         private const val MAX_VOICE_PROFILES = 12
         private const val MAX_DIGEST_INPUT_CHARS = 36_000
-        private const val MAX_BATCH_INPUT_CHARS = 28_000
-        private const val MAX_BATCH_ITEMS = 8
+        private const val MAX_BATCH_INPUT_CHARS = 16_000
+        private const val MAX_BATCH_ITEMS = 4
+
+        private val EXCLUDED_MODEL_MARKERS = listOf(
+            "embedding", "imagen", "veo", "tts", "aqa", "robotics",
+            "computer-use", "image-generation", "tuning", "vision"
+        )
+        private val LIVE_ONLY_MARKERS = listOf("live", "native-audio", "transcribe")
+        private val PREFERRED_SUMMARY_ORDER = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-4-neon"
+        )
+        private val PREFERRED_LIVE_ORDER = listOf(
+            "gemini-3.8-live",
+            "gemini-live-1",
+            "gemini-4-live",
+            "gemini-2.5-flash-native-audio-preview-12-2025"
+        )
 
         private val LIMIT_REGEX = Regex("""limit:\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val RETRY_HOURS_REGEX = Regex("""retry in\s+(\d+)h(?:(\d+)m)?""", RegexOption.IGNORE_CASE)
 
+        internal fun buildThinkingConfig(model: String): JSONObject? {
+            val lower = model.removePrefix("models/").lowercase()
+            return when {
+                lower.contains("3.5-flash-lite") -> JSONObject().put("thinkingLevel", "MINIMAL")
+                lower.contains("gemini-3") || lower.contains("gemini-4") -> JSONObject().put("thinkingLevel", "LOW")
+                lower.contains("2.5-flash") -> JSONObject().put("thinkingBudget", 0)
+                else -> null
+            }
+        }
+
+        internal fun buildGenerationConfig(model: String, maxOutputTokens: Int): JSONObject {
+            return JSONObject().apply {
+                put("temperature", 0.2)
+                put("responseMimeType", "application/json")
+                put("maxOutputTokens", maxOutputTokens)
+                buildThinkingConfig(model)?.let { put("thinkingConfig", it) }
+            }
+        }
+
+        internal fun extractResponseText(root: JSONObject): String {
+            val parts = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts") ?: return ""
+
+            val nonThoughtTexts = mutableListOf<String>()
+            val allTexts = mutableListOf<String>()
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                val text = part.optString("text", "")
+                if (text.isBlank()) continue
+                allTexts += text
+                if (!part.optBoolean("thought", false)) {
+                    nonThoughtTexts += text
+                }
+            }
+            val chosen = if (nonThoughtTexts.isNotEmpty()) nonThoughtTexts else allTexts
+            return chosen.joinToString("\n").trim()
+        }
+
+        internal fun parseAvailableModelsJson(body: String): AvailableGeminiModels {
+            val root = try {
+                JSONObject(body)
+            } catch (_: Exception) {
+                return AvailableGeminiModels(emptyList(), emptyList())
+            }
+            val models = root.optJSONArray("models") ?: return AvailableGeminiModels(emptyList(), emptyList())
+            val summary = LinkedHashSet<String>()
+            val live = LinkedHashSet<String>()
+
+            for (i in 0 until models.length()) {
+                val obj = models.optJSONObject(i) ?: continue
+                val cleanName = obj.optString("name").removePrefix("models/").trim()
+                if (cleanName.isBlank()) continue
+                val lower = cleanName.lowercase()
+                if (!lower.startsWith("gemini-")) continue
+                if (EXCLUDED_MODEL_MARKERS.any { lower.contains(it) }) continue
+
+                val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsGenerate = false
+                var supportsBidi = false
+                for (j in 0 until methods.length()) {
+                    when (methods.optString(j)) {
+                        "generateContent" -> supportsGenerate = true
+                        "bidiGenerateContent" -> supportsBidi = true
+                    }
+                }
+                if (supportsBidi) {
+                    live += cleanName
+                }
+                if (supportsGenerate && LIVE_ONLY_MARKERS.none { lower.contains(it) }) {
+                    summary += cleanName
+                }
+            }
+
+            fun sortWithPriority(items: Set<String>, preferred: List<String>): List<String> {
+                val rank = preferred.withIndex().associate { (idx, name) -> name to idx }
+                return items.sortedWith(
+                    compareBy<String>(
+                        { rank[it] ?: Int.MAX_VALUE },
+                        { it }
+                    )
+                )
+            }
+
+            return AvailableGeminiModels(
+                summaryModels = sortWithPriority(summary, PREFERRED_SUMMARY_ORDER),
+                liveModels = sortWithPriority(live, PREFERRED_LIVE_ORDER)
+            )
+        }
+
         internal fun classifyApiError(httpCode: Int, apiMsg: String, model: String): Exception {
             val lower = apiMsg.lowercase()
+
+            if (httpCode == 404 ||
+                lower.contains("is not found") ||
+                lower.contains("not supported for generatecontent")
+            ) {
+                return ModelNotFoundGeminiException(
+                    model = model,
+                    message = "Model '$model' is not recognized by the Gemini API. Select an available model in Settings."
+                )
+            }
 
             val isHardQuota = lower.contains("per day") ||
                 lower.contains("free_tier") ||

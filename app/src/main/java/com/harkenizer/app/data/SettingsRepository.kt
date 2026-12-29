@@ -240,16 +240,20 @@ data class AppSettings(
     val minConversationSeconds: Int = 10
 ) {
     companion object {
-        const val DEFAULT_SUMMARY_MODEL = "gemini-3.8-flash"
+        const val DEFAULT_SUMMARY_MODEL = "gemini-3.5-flash-lite"
         const val DEFAULT_LIVE_MODEL = "gemini-3.8-live"
         const val DEFAULT_LIVE_VOICE = "Aoede"
         val AVAILABLE_VOICES = listOf("Aoede", "Puck", "Kore", "Charon", "Fenrir")
         val AVAILABLE_SUMMARY_MODELS = listOf(
+            "gemini-3.5-flash-lite",
             "gemini-3.8-flash",
-            "gemini-3.8-pro"
+            "gemini-4-hydrogen",
+            "gemini-4-carbon"
         )
         val AVAILABLE_LIVE_MODELS = listOf(
             "gemini-3.8-live",
+            "gemini-live-1",
+            "gemini-4-live",
             "gemini-2.5-flash-native-audio-preview-12-2025"
         )
         const val DEFAULT_SYSTEM_PROMPT =
@@ -293,7 +297,7 @@ class SettingsRepository(private val context: Context) {
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         val rawSummary = prefs[Keys.SUMMARY_MODEL]
         val summaryModel = when (rawSummary) {
-            null, "", "gemini-2.5-flash", "gemini-2.0-flash" -> AppSettings.DEFAULT_SUMMARY_MODEL
+            null, "", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.8-pro" -> AppSettings.DEFAULT_SUMMARY_MODEL
             else -> rawSummary
         }
         val rawLive = prefs[Keys.LIVE_MODEL]

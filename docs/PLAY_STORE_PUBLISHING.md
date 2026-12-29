@@ -66,8 +66,24 @@ Once your first manual `.aab` is saved in Play Console:
 
 ---
 
-## Step 6: One-Click Automated Releases Forever
+## Step 6: Enable Automated Tester Announcement Emails (Google Group)
+To automatically email `harkenizer-closed-alpha-testers@googlegroups.com` whenever a release is published:
+
+1. Use a Google account that is allowed to post to `harkenizer-closed-alpha-testers@googlegroups.com`.
+2. Ensure **2-Step Verification** is enabled on that Google account, then create a 16-character **Google App Password** at [Google Account → App Passwords](https://myaccount.google.com/apppasswords).
+3. In your GitHub repository → **Settings → Secrets and variables → Actions → New repository secret**, add:
+   - `SMTP_USERNAME`: Your Gmail address (e.g., `you@gmail.com`)
+   - `SMTP_PASSWORD`: The 16-character Google App Password (no spaces required)
+4. *(Optional overrides)*:
+   - `SMTP_HOST`: Defaults to `smtp.gmail.com`
+   - `SMTP_PORT`: Defaults to `587` (uses STARTTLS; port `465` uses SSL)
+   - `SMTP_FROM`: Defaults to `Harkenizer Releases <SMTP_USERNAME>`
+   - `RELEASE_NOTIFY_TO`: Defaults to `harkenizer-closed-alpha-testers@googlegroups.com`
+
+---
+
+## Step 7: One-Click Automated Releases Forever
 From then on:
 - Go to **GitHub → Actions → Release APK & Google Play → Run workflow**
-- Pick **`bump`** (`patch` / `minor` / `major`) and **`play_track`** (`internal`, `alpha`, `beta`, or `production`)
-- GitHub Actions runs unit tests, builds & signs your `.apk` + `.aab`, creates the SemVer git tag & GitHub Release, and uploads the new `.aab` straight to Google Play!
+- Pick **`bump`** (`patch` / `minor` / `major`), **`play_track`** (`internal`, `alpha`, `beta`, or `production`), and keep **`notify_testers`** checked
+- GitHub Actions runs unit tests, builds & signs your `.apk` + `.aab`, creates the SemVer git tag & GitHub Release, uploads the new `.aab` straight to Google Play, and emails your closed alpha testing Google Group!

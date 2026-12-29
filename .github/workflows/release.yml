@@ -28,6 +28,11 @@ on:
         required: false
         default: false
         type: boolean
+      notify_testers:
+        description: "Email release announcement to harkenizer-closed-alpha-testers@googlegroups.com (requires SMTP secrets)"
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   build-and-test:
@@ -210,3 +215,107 @@ jobs:
         run: |
           echo "Google Play upload was skipped because release signing secrets (KEYSTORE_BASE64) or PLAY_SERVICE_ACCOUNT_JSON are not configured yet."
           echo "See docs/PLAY_STORE_PUBLISHING.md for the step-by-step Google Play setup guide."
+
+      - name: Check tester email credentials
+        id: smtp_creds
+        env:
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        run: |
+          if [ -n "$SMTP_USERNAME" ] && [ -n "$SMTP_PASSWORD" ]; then
+            echo "has_smtp_secret=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_smtp_secret=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Email release announcement to closed alpha testers
+        if: ${{ inputs.notify_testers != false && steps.smtp_creds.outputs.has_smtp_secret == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-and-test.outputs.tag }}
+          PLAY_TRACK: ${{ inputs.play_track }}
+          HAS_AAB: ${{ needs.build-and-test.outputs.has_aab }}
+          HAS_PLAY_SECRET: ${{ steps.play_creds.outputs.has_play_secret }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          RELEASE_NOTIFY_TO: ${{ secrets.RELEASE_NOTIFY_TO }}
+        run: |
+          gh release view "${TAG}" --json body,url > /tmp/release_info.json
+          python3 - <<'PY'
+          import json
+          import os
+          import smtplib
+          from email.message import EmailMessage
+
+          tag = os.environ["TAG"]
+          play_track = os.environ.get("PLAY_TRACK", "none")
+          play_uploaded = (
+              play_track != "none"
+              and os.environ.get("HAS_AAB") == "true"
+              and os.environ.get("HAS_PLAY_SECRET") == "true"
+          )
+
+          with open("/tmp/release_info.json", "r", encoding="utf-8") as f:
+              info = json.load(f)
+
+          release_url = info.get("url") or f"https://github.com/JDubbTX/harkenizer/releases/tag/{tag}"
+          release_notes = (info.get("body") or "See the GitHub Release page for full details.").strip()
+
+          smtp_host = (os.environ.get("SMTP_HOST") or "").strip() or "smtp.gmail.com"
+          smtp_port = int((os.environ.get("SMTP_PORT") or "").strip() or "587")
+          smtp_user = os.environ["SMTP_USERNAME"].strip()
+          smtp_pass = os.environ["SMTP_PASSWORD"].strip()
+          smtp_from = (os.environ.get("SMTP_FROM") or "").strip() or f"Harkenizer Releases <{smtp_user}>"
+          notify_to = (os.environ.get("RELEASE_NOTIFY_TO") or "").strip() or "harkenizer-closed-alpha-testers@googlegroups.com"
+
+          if play_uploaded:
+              subject = f"Harkenizer {tag} Released (Google Play {play_track})"
+              availability = (
+                  f"Google Play: Uploaded to the '{play_track}' track (updates usually roll out shortly in the Play Store)."
+              )
+          else:
+              subject = f"Harkenizer {tag} Released"
+              availability = "Google Play: Not uploaded for this run (APK available via GitHub Releases below)."
+
+          body = (
+              f"Hi Harkenizer testers,\n\n"
+              f"A new release of Harkenizer ({tag}) has just been published!\n\n"
+              f"{availability}\n"
+              f"GitHub Release & APK: {release_url}\n\n"
+              f"What's New:\n"
+              f"{release_notes}\n\n"
+              f"Please share any bugs, feedback, or feature requests here:\n"
+              f"https://github.com/JDubbTX/harkenizer/issues\n\n"
+              f"Thanks for testing Harkenizer!\n"
+          )
+
+          msg = EmailMessage()
+          msg["Subject"] = subject
+          msg["From"] = smtp_from
+          msg["To"] = notify_to
+          msg.set_content(body)
+
+          if smtp_port == 465:
+              with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=30) as server:
+                  server.login(smtp_user, smtp_pass)
+                  server.send_message(msg)
+          else:
+              with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as server:
+                  server.ehlo()
+                  server.starttls()
+                  server.ehlo()
+                  server.login(smtp_user, smtp_pass)
+                  server.send_message(msg)
+
+          print(f"Sent release announcement for {tag} to {notify_to} via {smtp_host}:{smtp_port}")
+          PY
+          rm -f /tmp/release_info.json
+
+      - name: Tester announcement email skipped notice
+        if: ${{ inputs.notify_testers != false && steps.smtp_creds.outputs.has_smtp_secret != 'true' }}
+        run: |
+          echo "Tester announcement email was skipped because SMTP_USERNAME and/or SMTP_PASSWORD secrets are not configured yet."
+          echo "See docs/PLAY_STORE_PUBLISHING.md (Step 6) to enable automatic announcements to harkenizer-closed-alpha-testers@googlegroups.com."

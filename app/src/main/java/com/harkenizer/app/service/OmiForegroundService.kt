@@ -36,6 +36,7 @@ import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.gemini.LiveSessionState
 import com.harkenizer.app.gemini.LiveVoiceBackend
 import com.harkenizer.app.gemini.NanoStatus
+import com.harkenizer.app.gemini.QuotaExceededGeminiException
 import com.harkenizer.app.gemini.RecordingMemoryTools
 import com.harkenizer.app.gemini.RetryableGeminiException
 import com.harkenizer.app.gemini.SummaryResult
@@ -789,7 +790,9 @@ class OmiForegroundService : Service() {
                 return
             }
 
+            var abortBatchForQuota = false
             for (chunk in queued.chunked(4)) {
+                if (abortBatchForQuota) break
                 val locked = chunk.filter { inFlightSummaryIds.add(it.id) }
                 if (locked.isEmpty()) continue
                 try {
@@ -817,6 +820,7 @@ class OmiForegroundService : Service() {
                         }
                     } else {
                         val err = batchRes.exceptionOrNull()
+                        val isQuota = err is QuotaExceededGeminiException
                         val isRetryable = err is RetryableGeminiException
                         locked.forEach { item ->
                             if (isRetryable && !force) {
@@ -828,6 +832,10 @@ class OmiForegroundService : Service() {
                                     err?.message ?: "Batch summarization failed"
                                 )
                             }
+                        }
+                        if (isQuota) {
+                            Log.w(TAG, "Aborting remaining summary batch chunks due to quota/spending cap: ${err.message}")
+                            abortBatchForQuota = true
                         }
                     }
                 } finally {

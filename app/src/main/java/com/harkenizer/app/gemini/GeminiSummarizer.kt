@@ -877,15 +877,22 @@ class GeminiSummarizer {
 
         private val EXCLUDED_MODEL_MARKERS = listOf(
             "embedding", "imagen", "veo", "tts", "aqa", "robotics",
-            "computer-use", "image-generation", "tuning", "vision"
+            "computer-use", "image", "tuning", "vision", "deep-research",
+            "thinking", "nano-banana", "learnlm", "gemma", "customtools",
+            "-exp", "-latest"
         )
         private val LIVE_ONLY_MARKERS = listOf("live", "native-audio", "transcribe")
+        private val DATED_SNAPSHOT_REGEX = Regex("""(-\d{3}|-\d{2}-\d{2}|-\d{2}-\d{4})$""")
+        private const val MAX_DISPLAYED_SUMMARY_MODELS = 4
+        private const val MAX_DISPLAYED_LIVE_MODELS = 3
         private val PREFERRED_SUMMARY_ORDER = listOf(
             "gemini-3.5-flash-lite",
             "gemini-3.8-flash",
             "gemini-4-hydrogen",
             "gemini-4-carbon",
-            "gemini-4-neon"
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro"
         )
         private val PREFERRED_LIVE_ORDER = listOf(
             "gemini-3.8-live",
@@ -937,6 +944,22 @@ class GeminiSummarizer {
             return chosen.joinToString("\n").trim()
         }
 
+        internal fun describeSummaryModel(model: String): String {
+            val lower = model.removePrefix("models/").lowercase()
+            return when {
+                lower.contains("flash-lite") ->
+                    "Fastest & lowest cost — great for quick voice transcription & summaries"
+                lower.contains("3.8-flash") || lower.contains("2.5-flash") ->
+                    "Balanced speed, audio accuracy & speaker diarization"
+                lower.contains("hydrogen") || lower.contains("helium") ->
+                    "Next-gen fast multimodal for voice & transcripts"
+                lower.contains("carbon") || lower.contains("neon") || lower.contains("pro") ->
+                    "Deepest reasoning for complex meetings (slower, higher cost)"
+                else ->
+                    "Multimodal Gemini model for voice transcription & summaries"
+            }
+        }
+
         internal fun parseAvailableModelsJson(body: String): AvailableGeminiModels {
             val root = try {
                 JSONObject(body)
@@ -953,6 +976,7 @@ class GeminiSummarizer {
                 if (cleanName.isBlank()) continue
                 val lower = cleanName.lowercase()
                 if (!lower.startsWith("gemini-")) continue
+                if (lower.startsWith("gemini-1.") || lower.startsWith("gemini-2.0")) continue
                 if (EXCLUDED_MODEL_MARKERS.any { lower.contains(it) }) continue
 
                 val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
@@ -964,27 +988,45 @@ class GeminiSummarizer {
                         "bidiGenerateContent" -> supportsBidi = true
                     }
                 }
-                if (supportsBidi) {
+                val isDatedSnapshot = DATED_SNAPSHOT_REGEX.containsMatchIn(lower)
+                if (supportsBidi &&
+                    (!isDatedSnapshot || cleanName == "gemini-2.5-flash-native-audio-preview-12-2025")
+                ) {
                     live += cleanName
                 }
-                if (supportsGenerate && LIVE_ONLY_MARKERS.none { lower.contains(it) }) {
+                if (supportsGenerate &&
+                    !isDatedSnapshot &&
+                    LIVE_ONLY_MARKERS.none { lower.contains(it) }
+                ) {
                     summary += cleanName
                 }
             }
 
-            fun sortWithPriority(items: Set<String>, preferred: List<String>): List<String> {
+            fun sortWithPriority(items: Set<String>, preferred: List<String>, maxCount: Int): List<String> {
                 val rank = preferred.withIndex().associate { (idx, name) -> name to idx }
-                return items.sortedWith(
+                val nonPreview = items.filterNot { it.lowercase().contains("preview") }
+                val base = if (nonPreview.isNotEmpty()) nonPreview else items.toList()
+                return base.sortedWith(
                     compareBy<String>(
                         { rank[it] ?: Int.MAX_VALUE },
                         { it }
                     )
-                )
+                ).take(maxCount)
+            }
+
+            val sortedLive = run {
+                val rank = PREFERRED_LIVE_ORDER.withIndex().associate { (idx, name) -> name to idx }
+                live.sortedWith(
+                    compareBy<String>(
+                        { rank[it] ?: Int.MAX_VALUE },
+                        { it }
+                    )
+                ).take(MAX_DISPLAYED_LIVE_MODELS)
             }
 
             return AvailableGeminiModels(
-                summaryModels = sortWithPriority(summary, PREFERRED_SUMMARY_ORDER),
-                liveModels = sortWithPriority(live, PREFERRED_LIVE_ORDER)
+                summaryModels = sortWithPriority(summary, PREFERRED_SUMMARY_ORDER, MAX_DISPLAYED_SUMMARY_MODELS),
+                liveModels = sortedLive
             )
         }
 
@@ -1001,11 +1043,21 @@ class GeminiSummarizer {
                 )
             }
 
+            val isSpendCap = lower.contains("spending cap") ||
+                lower.contains("spend cap") ||
+                lower.contains("monthly spend")
+            if (isSpendCap) {
+                return QuotaExceededGeminiException(
+                    "Monthly Gemini API spending cap reached. Manage your cap at aistudio.google.com/spend, or switch to Free On-Device Gemini Nano in Settings."
+                )
+            }
+
             val isHardQuota = lower.contains("per day") ||
                 lower.contains("free_tier") ||
                 lower.contains("free tier") ||
                 lower.contains("exceeded your current quota") ||
                 lower.contains("limit: 0") ||
+                lower.contains("billing") ||
                 RETRY_HOURS_REGEX.containsMatchIn(apiMsg)
 
             if (isHardQuota) {

@@ -44,4 +44,16 @@ class GeminiErrorClassifierTest {
         assertFalse(ex is RetryableGeminiException)
         assertTrue(ex.message.orEmpty().contains("gemini-3.8-pro"))
     }
+
+    @Test
+    fun monthlySpendingCapIsNotRetriedAndMentionsSpendPageAndNano() {
+        val raw = "Your project has exceeded its monthly spending cap. Please go to AI Studio at https://aistudio.google.com/spend to manage your project spend cap."
+        val ex = GeminiSummarizer.classifyApiError(429, raw, "gemini-3.5-flash-lite")
+        assertTrue(ex is QuotaExceededGeminiException)
+        assertFalse(ex is RetryableGeminiException)
+        val msg = ex.message.orEmpty()
+        assertTrue("Expected spending cap mention, got: $msg", msg.contains("spending cap", ignoreCase = true))
+        assertTrue("Expected spend URL mention, got: $msg", msg.contains("aistudio.google.com/spend"))
+        assertTrue("Expected Gemini Nano mention, got: $msg", msg.contains("Gemini Nano"))
+    }
 }

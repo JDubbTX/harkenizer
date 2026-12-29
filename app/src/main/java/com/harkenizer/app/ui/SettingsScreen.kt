@@ -108,6 +108,7 @@ import com.harkenizer.app.data.ThemeMode
 import com.harkenizer.app.data.formatDurationShort
 import com.harkenizer.app.data.formatHumanBytes
 import com.harkenizer.app.data.sortStorageItems
+import com.harkenizer.app.gemini.GeminiSummarizer
 import com.harkenizer.app.gemini.NanoStatus
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -792,6 +793,11 @@ fun SettingsScreen(
                         )
                     }
                 }
+                Text(
+                    text = GeminiSummarizer.describeSummaryModel(settings.summaryModel),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (!modelsRefreshNote.isNullOrBlank()) {
                     Text(
                         text = modelsRefreshNote.orEmpty(),

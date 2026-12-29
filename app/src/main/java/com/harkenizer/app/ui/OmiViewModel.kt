@@ -613,7 +613,7 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
                     _availableSummaryModels.value = summaryList
                     _availableLiveModels.value = liveList
                     _modelsRefreshNote.value =
-                        "Loaded ${summaryList.size} summary & ${liveList.size} live models from your API key"
+                        "Showing ${summaryList.size} voice-ready summary & ${liveList.size} live models for your API key"
                 }.onFailure { err ->
                     _modelsRefreshNote.value = err.message ?: "Could not load models from API"
                 }

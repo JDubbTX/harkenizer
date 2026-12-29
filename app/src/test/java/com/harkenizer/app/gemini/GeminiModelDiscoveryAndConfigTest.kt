@@ -106,6 +106,50 @@ class GeminiModelDiscoveryAndConfigTest {
                 {
                   "name": "models/imagen-3.0-generate-002",
                   "supportedGenerationMethods": ["predict"]
+                },
+                {
+                  "name": "models/gemini-1.5-pro",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.0-flash-001",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-preview-05-20",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-deep-research-pro",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-pro-exp-03-25",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-flash-latest",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-4-neon",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-pro",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-4-live",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-native-audio-preview-12-2025",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
                 }
               ]
             }
@@ -123,7 +167,7 @@ class GeminiModelDiscoveryAndConfigTest {
             parsed.summaryModels
         )
         assertEquals(
-            listOf("gemini-3.8-live", "gemini-live-1"),
+            listOf("gemini-3.8-live", "gemini-live-1", "gemini-4-live"),
             parsed.liveModels
         )
     }

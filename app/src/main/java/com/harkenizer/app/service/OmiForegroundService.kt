@@ -846,7 +846,7 @@ class OmiForegroundService : Service() {
                 dao.updateStatus(
                     id,
                     SummaryStatus.ERROR,
-                    "Add a free Groq API key in Settings → On-Device Speech Model"
+                    "Add a free Groq API key in Settings → API Keys"
                 )
                 return
             }

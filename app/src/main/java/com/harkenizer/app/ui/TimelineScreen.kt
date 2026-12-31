@@ -671,7 +671,7 @@ fun TimelineScreen(
                         text = if (activeHdModel != null) {
                             "100% free & offline high-accuracy transcription via ${activeHdModel.label}, then summarizes with your active processing mode."
                         } else {
-                            "Download NVIDIA Parakeet 0.6B or OpenAI Whisper in Settings → On-Device Speech Model for free offline HD transcription."
+                            "Download NVIDIA Parakeet 0.6B or OpenAI Whisper in Settings → Transcription for free offline HD transcription."
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -698,7 +698,7 @@ fun TimelineScreen(
                         text = if (hasGroqKey) {
                             "Blazing-fast free Whisper Large-v3 Turbo via Groq, then summarizes with your active mode."
                         } else {
-                            "Add a free Groq API key in Settings → On-Device Speech Model."
+                            "Add a free Groq API key in Settings → API Keys."
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

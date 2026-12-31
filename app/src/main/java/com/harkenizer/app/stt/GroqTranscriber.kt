@@ -61,7 +61,7 @@ class GroqTranscriber {
         val cleaned = sanitizeApiKey(apiKey)
         if (cleaned.isBlank()) {
             return@withContext Result.failure(
-                IllegalArgumentException("Add a free Groq API key in Settings → On-Device Speech Model")
+                IllegalArgumentException("Add a free Groq API key in Settings → API Keys")
             )
         }
         if (!wavFile.exists() || wavFile.length() <= 44L) {
@@ -89,7 +89,7 @@ class GroqTranscriber {
         val cleaned = sanitizeApiKey(apiKey)
         if (cleaned.isBlank()) {
             return@withContext Result.failure(
-                IllegalArgumentException("Add a free Groq API key in Settings → On-Device Speech Model")
+                IllegalArgumentException("Add a free Groq API key in Settings → API Keys")
             )
         }
         if (pcmSamples.isEmpty()) {

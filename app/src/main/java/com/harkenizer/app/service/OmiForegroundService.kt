@@ -187,8 +187,10 @@ class OmiForegroundService : Service() {
             )
             app.bleManager.setAutoReconnect(settings.autoReconnect)
 
-            // Initialize Sherpa-ONNX immediately if model is already downloaded
-            app.modelDownloadManager.getReadyPaths()?.let { paths ->
+            // Initialize Sherpa-ONNX immediately if selected (or any) live model is already downloaded
+            app.modelDownloadManager.setActiveModel(settings.liveSttModel)
+            (app.modelDownloadManager.getReadyPaths(settings.liveSttModel)
+                ?: app.modelDownloadManager.firstInstalledPaths())?.let { paths ->
                 if (!app.transcriber.isInitialized.value) {
                     app.transcriber.initialize(paths)
                 }

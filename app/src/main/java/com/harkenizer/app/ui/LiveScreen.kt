@@ -87,6 +87,7 @@ import com.harkenizer.app.audio.AvailableExternalMic
 import com.harkenizer.app.audio.MicInputPreference
 import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.ble.ScannedOmiDevice
+import com.harkenizer.app.data.LiveSttModel
 import com.harkenizer.app.data.LiveVoiceMode
 import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.TodoItemEntity
@@ -237,8 +238,9 @@ fun LiveScreen(
         if (modelStatus !is ModelStatus.Ready) {
             item {
                 SttModelDownloadCard(
+                    liveModel = settings.liveSttModel,
                     status = modelStatus,
-                    onDownloadClick = { viewModel.downloadSttModel() }
+                    onDownloadClick = { viewModel.downloadSttModel(settings.liveSttModel) }
                 )
             }
         }
@@ -417,6 +419,7 @@ private fun SetupBannerCard(
 
 @Composable
 private fun SttModelDownloadCard(
+    liveModel: LiveSttModel,
     status: ModelStatus,
     onDownloadClick: () -> Unit
 ) {
@@ -429,7 +432,7 @@ private fun SttModelDownloadCard(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Rounded.CloudDownload, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Text(
-                    text = "On-Device Speech Model",
+                    text = "Live Speech Model",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -437,12 +440,12 @@ private fun SttModelDownloadCard(
             when (status) {
                 is ModelStatus.NotDownloaded -> {
                     Text(
-                        text = "Download the local Sherpa-ONNX English streaming model (~102 MB) once for free, private, always-on transcription.",
+                        text = "Download ${liveModel.label} (${liveModel.sizeLabel}) once for free, private, always-on transcription. Switch models anytime in Settings → Transcription.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(onClick = onDownloadClick) {
-                        Text("Download On-Device STT Model")
+                        Text("Download ${liveModel.shortLabel} (${liveModel.sizeLabel})")
                     }
                 }
                 is ModelStatus.Downloading -> {

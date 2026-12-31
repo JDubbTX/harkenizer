@@ -20,6 +20,7 @@ import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.DigestPeriodType
 import com.harkenizer.app.data.GeminiUsageSnapshot
 import com.harkenizer.app.data.HighAccuracySttModel
+import com.harkenizer.app.data.LiveSttModel
 import com.harkenizer.app.data.LiveVoiceMode
 import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.RecordingStorageItem
@@ -140,6 +141,7 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
     val micPreference: StateFlow<MicInputPreference> = app.bleManager.micPreference
 
     val modelStatus: StateFlow<ModelStatus> = app.modelDownloadManager.status
+    val liveSttStatuses: StateFlow<Map<LiveSttModel, ModelStatus>> = app.modelDownloadManager.statuses
     val highAccuracySttStatuses: StateFlow<Map<HighAccuracySttModel, OfflineModelStatus>> =
         app.highAccuracyStt.statuses
     val sttReady: StateFlow<Boolean> = app.transcriber.isInitialized
@@ -152,6 +154,9 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             app.nanoEngine.refreshAvailability()
+        }
+        viewModelScope.launch {
+            app.modelDownloadManager.setActiveModel(app.settingsRepository.getSettings().liveSttModel)
         }
     }
 
@@ -361,18 +366,32 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun downloadSttModel() {
+    fun setLiveSttModel(model: LiveSttModel) {
         viewModelScope.launch {
-            val paths = app.modelDownloadManager.downloadModelIfNeeded()
-            if (paths != null) {
+            app.settingsRepository.setLiveSttModel(model)
+            app.modelDownloadManager.setActiveModel(model)
+            app.modelDownloadManager.getReadyPaths(model)?.let { paths ->
                 app.transcriber.initialize(paths)
             }
         }
     }
 
-    fun deleteSttModel() {
-        app.transcriber.release()
-        app.modelDownloadManager.deleteModel()
+    fun downloadSttModel(model: LiveSttModel? = null) {
+        viewModelScope.launch {
+            val target = model ?: settings.value.liveSttModel
+            val paths = app.modelDownloadManager.downloadModelIfNeeded(target)
+            if (paths != null && target == settings.value.liveSttModel) {
+                app.transcriber.initialize(paths)
+            }
+        }
+    }
+
+    fun deleteSttModel(model: LiveSttModel? = null) {
+        val target = model ?: settings.value.liveSttModel
+        if (target == settings.value.liveSttModel) {
+            app.transcriber.release()
+        }
+        app.modelDownloadManager.deleteModel(target)
     }
 
     fun setHighAccuracySttModel(model: HighAccuracySttModel) {
@@ -536,7 +555,8 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
 
             // Ensure local streaming STT model is initialized if already downloaded
             if (!useGroq && hdModel == null && !app.transcriber.isInitialized.value) {
-                val paths = app.modelDownloadManager.getReadyPaths()
+                val paths = app.modelDownloadManager.getReadyPaths(currentSettings.liveSttModel)
+                    ?: app.modelDownloadManager.firstInstalledPaths()
                 if (paths != null) {
                     app.transcriber.initialize(paths)
                     kotlinx.coroutines.delay(500L)

@@ -1,6 +1,7 @@
 package com.harkenizer.app.stt
 
 import com.harkenizer.app.data.HighAccuracySttModel
+import com.harkenizer.app.data.LiveSttModel
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -229,6 +230,26 @@ class HighAccuracySttTest {
 
         val err429 = GroqTranscriber.classifyHttpError(429, """{"error":{"message":"Rate limit exceeded"}}""")
         assertTrue("Expected 429 message to mention rate limit: $err429", err429.contains("rate limit"))
+    }
+
+    @Test
+    fun liveSttModelFromKeyAndConfigMetadataMatchSherpaOnnx() {
+        assertEquals(LiveSttModel.ZIPFORMER_20M, LiveSttModel.fromKey("zipformer_20m"))
+        assertEquals(LiveSttModel.FAST_CONFORMER_EN, LiveSttModel.fromKey("fast_conformer_en"))
+        assertEquals(LiveSttModel.NEMOTRON_0_6B_EN, LiveSttModel.fromKey("nemotron_0_6b_en"))
+        assertEquals(LiveSttModel.PARAKEET_UNIFIED_0_6B, LiveSttModel.fromKey("parakeet_unified_0_6b"))
+        assertEquals(LiveSttModel.ZIPFORMER_20M, LiveSttModel.fromKey(null))
+        assertEquals(LiveSttModel.ZIPFORMER_20M, LiveSttModel.fromKey("unknown_live_model"))
+
+        assertEquals("zipformer", LiveSttModel.ZIPFORMER_20M.modelType)
+        assertEquals("", LiveSttModel.FAST_CONFORMER_EN.modelType)
+        assertEquals("", LiveSttModel.NEMOTRON_0_6B_EN.modelType)
+        assertEquals("", LiveSttModel.PARAKEET_UNIFIED_0_6B.modelType)
+
+        LiveSttModel.entries.forEach { model ->
+            assertTrue("Expected non-blank URL for ${model.key}", model.downloadUrl.startsWith("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"))
+            assertTrue("Expected positive recommendedThreads for ${model.key}", model.recommendedThreads in 1..4)
+        }
     }
 
     private fun writeChunk(out: ByteArrayOutputStream, id: String, payload: ByteArray) {

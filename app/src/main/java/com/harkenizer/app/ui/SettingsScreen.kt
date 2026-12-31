@@ -99,6 +99,7 @@ import com.harkenizer.app.data.AppSettings
 import com.harkenizer.app.data.AutoSummarySchedule
 import com.harkenizer.app.data.ColorTheme
 import com.harkenizer.app.data.HighAccuracySttModel
+import com.harkenizer.app.data.LiveSttModel
 import com.harkenizer.app.data.LiveVoiceMode
 import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.RecordingStorageItem
@@ -139,6 +140,7 @@ fun SettingsScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val usage by viewModel.usage.collectAsStateWithLifecycle()
     val modelStatus by viewModel.modelStatus.collectAsStateWithLifecycle()
+    val liveSttStatuses by viewModel.liveSttStatuses.collectAsStateWithLifecycle()
     val highAccuracyStatuses by viewModel.highAccuracySttStatuses.collectAsStateWithLifecycle()
     val groqApiKeyTestState by viewModel.groqApiKeyTestState.collectAsStateWithLifecycle()
     val serviceRunning by viewModel.serviceRunning.collectAsStateWithLifecycle()
@@ -670,8 +672,10 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Transcription (Live Zipformer + High-Accuracy Refinement)
+        // 2. Transcription (Selectable Live Streaming Model + High-Accuracy Refinement)
         item {
+            val selectedLive = settings.liveSttModel
+            val selectedLiveStatus = liveSttStatuses[selectedLive] ?: ModelStatus.NotDownloaded
             val selectedHd = settings.highAccuracySttModel
             val selectedHdStatus = if (selectedHd == HighAccuracySttModel.NONE || selectedHd.isCloud) {
                 null
@@ -680,19 +684,19 @@ fun SettingsScreen(
             }
             val sttSubtitle = when {
                 selectedHd == HighAccuracySttModel.GROQ_WHISPER_TURBO && settings.groqApiKey.isNotBlank() ->
-                    "Live Zipformer + Groq Free ready"
+                    "${selectedLive.shortLabel} + Groq Free ready"
                 selectedHd == HighAccuracySttModel.GROQ_WHISPER_TURBO ->
-                    "Live Zipformer + Groq Free (add key)"
+                    "${selectedLive.shortLabel} + Groq Free (add key)"
                 selectedHd != HighAccuracySttModel.NONE && selectedHdStatus is OfflineModelStatus.Ready ->
-                    "Live Zipformer + ${selectedHd.shortLabel} ready"
+                    "${selectedLive.shortLabel} + ${selectedHd.shortLabel} ready"
                 selectedHd != HighAccuracySttModel.NONE && selectedHdStatus is OfflineModelStatus.Downloading ->
                     "Downloading ${selectedHd.shortLabel}..."
                 selectedHd != HighAccuracySttModel.NONE && selectedHdStatus is OfflineModelStatus.Extracting ->
                     "Extracting ${selectedHd.shortLabel}..."
-                modelStatus is ModelStatus.Ready -> "Live Zipformer ready"
-                modelStatus is ModelStatus.Downloading -> "Downloading..."
-                modelStatus is ModelStatus.Extracting -> "Extracting..."
-                modelStatus is ModelStatus.Error -> "Download error"
+                selectedLiveStatus is ModelStatus.Ready -> "${selectedLive.shortLabel} ready"
+                selectedLiveStatus is ModelStatus.Downloading -> "Downloading ${selectedLive.shortLabel}..."
+                selectedLiveStatus is ModelStatus.Extracting -> "Extracting ${selectedLive.shortLabel}..."
+                selectedLiveStatus is ModelStatus.Error -> "Download error"
                 else -> "Not downloaded"
             }
             SettingsSectionCard(
@@ -703,35 +707,94 @@ fun SettingsScreen(
                 onToggle = { toggleSection("transcription") }
             ) {
                 Text(
-                    text = "Live Captions (On-Device Streaming Zipformer)",
+                    text = "Live Captions (On-Device Streaming)",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
-                val statusLabel = when (modelStatus) {
-                    is ModelStatus.Ready -> "Installed & ready for fast real-time captions"
-                    is ModelStatus.Downloading -> "Downloading..."
-                    is ModelStatus.Extracting -> "Extracting..."
-                    is ModelStatus.Error -> "Error: ${(modelStatus as ModelStatus.Error).message}"
-                    is ModelStatus.NotDownloaded -> "Not downloaded yet"
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    LiveSttModel.entries.forEach { model ->
+                        FilterChip(
+                            selected = selectedLive == model,
+                            onClick = { viewModel.setLiveSttModel(model) },
+                            label = { Text(model.shortLabel) }
+                        )
+                    }
                 }
                 Text(
-                    text = statusLabel,
+                    text = "${selectedLive.label} • ${selectedLive.description}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (modelStatus is ModelStatus.Ready) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (modelStatus is ModelStatus.Ready) {
-                    OutlinedButton(
-                        onClick = { viewModel.deleteSttModel() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Remove Live Model (~102 MB)")
+                when (val st = selectedLiveStatus) {
+                    is ModelStatus.Ready -> {
+                        Text(
+                            text = if (st.sizeMb > 0f) {
+                                "Installed (${"%.0f".format(st.sizeMb)} MB) — active for live captions"
+                            } else {
+                                "Installed & active for live captions"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                        OutlinedButton(
+                            onClick = { viewModel.deleteSttModel(selectedLive) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (st.sizeMb > 0f) {
+                                    "Remove ${selectedLive.shortLabel} (${"%.0f".format(st.sizeMb)} MB)"
+                                } else {
+                                    "Remove ${selectedLive.shortLabel} (${selectedLive.sizeLabel})"
+                                }
+                            )
+                        }
                     }
-                } else {
-                    Button(
-                        onClick = { viewModel.downloadSttModel() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Download Live Model (~102 MB)")
+                    is ModelStatus.Downloading -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            LinearProgressIndicator(
+                                progress = { st.progress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = "Downloading ${selectedLive.shortLabel}: ${"%.0f".format(st.downloadedMb)} / ${"%.0f".format(st.totalMb)} MB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    is ModelStatus.Extracting -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            Text(
+                                text = "Extracting & optimizing ${selectedLive.shortLabel}...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    is ModelStatus.Error -> {
+                        Text(
+                            text = "Error: ${st.message}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Button(
+                            onClick = { viewModel.downloadSttModel(selectedLive) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Retry Download (${selectedLive.sizeLabel})")
+                        }
+                    }
+                    ModelStatus.NotDownloaded -> {
+                        Button(
+                            onClick = { viewModel.downloadSttModel(selectedLive) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Download ${selectedLive.shortLabel} (${selectedLive.sizeLabel})")
+                        }
                     }
                 }
 

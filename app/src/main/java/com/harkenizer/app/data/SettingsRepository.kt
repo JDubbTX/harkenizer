@@ -210,6 +210,73 @@ enum class AutoSummarySchedule(
     }
 }
 
+enum class LiveSttModel(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val sizeLabel: String,
+    val estimatedMb: Float,
+    val description: String,
+    val dirName: String,
+    val downloadUrl: String,
+    val modelType: String,
+    val recommendedThreads: Int
+) {
+    ZIPFORMER_20M(
+        key = "zipformer_20m",
+        label = "Zipformer EN 20M (Ultra-Light)",
+        shortLabel = "Zipformer 20M",
+        sizeLabel = "~103 MB",
+        estimatedMb = 103f,
+        description = "Smallest & lightest battery footprint for all-day pendant listening. Pair with Stage-2 refinement for best accuracy.",
+        dirName = "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17-mobile",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17-mobile.tar.bz2",
+        modelType = "zipformer",
+        recommendedThreads = 2
+    ),
+    FAST_CONFORMER_EN(
+        key = "fast_conformer_en",
+        label = "NVIDIA FastConformer EN (480ms INT8)",
+        shortLabel = "FastConformer",
+        sizeLabel = "~101 MB",
+        estimatedMb = 101f,
+        description = "Best all-day balance: same ~100 MB footprint as Zipformer 20M, with NVIDIA's 114M FastConformer accuracy & low battery use.",
+        dirName = "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-480ms-int8",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-480ms-int8.tar.bz2",
+        modelType = "",
+        recommendedThreads = 2
+    ),
+    NEMOTRON_0_6B_EN(
+        key = "nemotron_0_6b_en",
+        label = "NVIDIA Nemotron 0.6B Streaming (560ms INT8)",
+        shortLabel = "Nemotron 0.6B",
+        sizeLabel = "~443 MB",
+        estimatedMb = 443f,
+        description = "Flagship live accuracy (~6.9% WER) with live punctuation & capitalization. Best on Pixel 10 Pro XL; uses more RAM & battery.",
+        dirName = "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25.tar.bz2",
+        modelType = "",
+        recommendedThreads = 4
+    ),
+    PARAKEET_UNIFIED_0_6B(
+        key = "parakeet_unified_0_6b",
+        label = "NVIDIA Parakeet Unified 0.6B Streaming (560ms)",
+        shortLabel = "Parakeet Live",
+        sizeLabel = "~478 MB",
+        estimatedMb = 478f,
+        description = "Near-offline Parakeet 0.6B accuracy live word-by-word with punctuation & caps. Uses more RAM & battery than ~100 MB models.",
+        dirName = "sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-streaming-560ms",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-streaming-560ms.tar.bz2",
+        modelType = "",
+        recommendedThreads = 4
+    );
+
+    companion object {
+        fun fromKey(key: String?): LiveSttModel =
+            entries.firstOrNull { it.key == key } ?: ZIPFORMER_20M
+    }
+}
+
 enum class HighAccuracySttModel(
     val key: String,
     val label: String,
@@ -319,6 +386,7 @@ data class AppSettings(
     val onlyCaptureRealConversations: Boolean = true,
     val minConversationWords: Int = 20,
     val minConversationSeconds: Int = 10,
+    val liveSttModel: LiveSttModel = LiveSttModel.ZIPFORMER_20M,
     val highAccuracySttModel: HighAccuracySttModel = HighAccuracySttModel.PARAKEET_TDT_V2,
     val groqApiKey: String = ""
 ) {
@@ -375,6 +443,7 @@ class SettingsRepository(private val context: Context) {
         val ONLY_CAPTURE_REAL_CONVERSATIONS = booleanPreferencesKey("only_capture_real_conversations")
         val MIN_CONVERSATION_WORDS = intPreferencesKey("min_conversation_words")
         val MIN_CONVERSATION_SECONDS = intPreferencesKey("min_conversation_seconds")
+        val LIVE_STT_MODEL = stringPreferencesKey("live_stt_model")
         val HIGH_ACCURACY_STT_MODEL = stringPreferencesKey("high_accuracy_stt_model")
         val GROQ_API_KEY = stringPreferencesKey("groq_api_key")
     }
@@ -418,6 +487,7 @@ class SettingsRepository(private val context: Context) {
             onlyCaptureRealConversations = prefs[Keys.ONLY_CAPTURE_REAL_CONVERSATIONS] ?: true,
             minConversationWords = prefs[Keys.MIN_CONVERSATION_WORDS] ?: 20,
             minConversationSeconds = prefs[Keys.MIN_CONVERSATION_SECONDS] ?: 10,
+            liveSttModel = LiveSttModel.fromKey(prefs[Keys.LIVE_STT_MODEL]),
             highAccuracySttModel = HighAccuracySttModel.fromKey(prefs[Keys.HIGH_ACCURACY_STT_MODEL]),
             groqApiKey = prefs[Keys.GROQ_API_KEY] ?: ""
         )
@@ -537,6 +607,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setMinConversationSeconds(seconds: Int) {
         context.dataStore.edit { it[Keys.MIN_CONVERSATION_SECONDS] = seconds.coerceIn(3, 60) }
+    }
+
+    suspend fun setLiveSttModel(model: LiveSttModel) {
+        context.dataStore.edit { it[Keys.LIVE_STT_MODEL] = model.key }
     }
 
     suspend fun setHighAccuracySttModel(model: HighAccuracySttModel) {

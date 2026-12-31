@@ -109,10 +109,13 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
                             joiner = paths.joiner
                         ),
                         tokens = paths.tokens,
-                        numThreads = 2,
+                        numThreads = paths.numThreads.coerceIn(
+                            1,
+                            Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+                        ),
                         debug = false,
                         provider = "cpu",
-                        modelType = "zipformer"
+                        modelType = paths.modelType
                     ),
                     enableEndpoint = true,
                     endpointConfig = EndpointConfig(
@@ -129,9 +132,9 @@ class AlwaysOnTranscriber(private val wavRecorder: WavRecorder) {
                 stream = st
                 _isInitialized.value = true
                 startSilenceWatchdog()
-                Log.i(TAG, "Sherpa-ONNX OnlineRecognizer initialized successfully")
+                Log.i(TAG, "Sherpa-ONNX OnlineRecognizer initialized successfully (${paths.modelKey})")
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to initialize Sherpa-ONNX OnlineRecognizer", e)
+                Log.e(TAG, "Failed to initialize Sherpa-ONNX OnlineRecognizer (${paths.modelKey})", e)
                 _isInitialized.value = false
             }
         }

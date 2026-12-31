@@ -1596,7 +1596,10 @@ fun SettingsScreen(
                 if (selectedHd == HighAccuracySttModel.GROQ_WHISPER_TURBO) {
                     OutlinedTextField(
                         value = groqKeyDraft,
-                        onValueChange = { groqKeyDraft = it },
+                        onValueChange = {
+                            groqKeyDraft = it
+                            viewModel.resetGroqApiKeyTestState()
+                        },
                         label = { Text("Groq API Key (gsk_...)") },
                         singleLine = true,
                         visualTransformation = if (showGroqKey) {
@@ -1609,9 +1612,15 @@ fun SettingsScreen(
                                 IconButton(
                                     onClick = {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+                                        val clip = cm?.primaryClip?.getItemAt(0)
+                                            ?.coerceToText(context)?.toString()
+                                            ?.replace(Regex("\\s+"), "").orEmpty()
                                         if (clip.isNotBlank()) {
                                             groqKeyDraft = clip
+                                            viewModel.resetGroqApiKeyTestState()
+                                            Toast.makeText(context, "Pasted from clipboard", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
                                         }
                                     }
                                 ) {
@@ -1649,7 +1658,7 @@ fun SettingsScreen(
                             )
                         }
                         OutlinedButton(
-                            onClick = { openUrl("https://console.groq.com/keys") },
+                            onClick = { openUrl("https://console.groq.com/login") },
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Get Free Key")
@@ -1663,7 +1672,7 @@ fun SettingsScreen(
                         ApiKeyTestState.Idle -> if (settings.groqApiKey.isNotBlank()) {
                             "Key saved — tap Save & Verify to re-check"
                         } else {
-                            "Not configured yet — paste a free key from console.groq.com/keys"
+                            "Not configured yet — sign in at console.groq.com/login, create an API key, and paste it above"
                         }
                     }
                     val groqStatusColor = when (groqApiKeyTestState) {
@@ -1678,6 +1687,11 @@ fun SettingsScreen(
                     )
                     Text(
                         text = "Privacy: Groq uploads audio to Groq's cloud API for transcription. Choose Parakeet 0.6B or Whisper Small/Base for 100% offline processing.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Tip: Groq blocks VPN by Google and most VPNs (HTTP 403). Exclude Harkenizer in VPN by Google settings (or pause VPN) when using Groq, or pick Parakeet 0.6B / Whisper to stay 100% offline with VPN on.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

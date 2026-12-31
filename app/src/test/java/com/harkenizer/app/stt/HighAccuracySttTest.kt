@@ -205,6 +205,32 @@ class HighAccuracySttTest {
         )
     }
 
+    @Test
+    fun sanitizeGroqApiKeyStripsWhitespaceAndNewlines() {
+        assertEquals(
+            "gsk_abc123def456",
+            GroqTranscriber.sanitizeApiKey("  gsk_abc123\ndef456\t \r\n")
+        )
+        assertEquals("", GroqTranscriber.sanitizeApiKey("   \n\t  "))
+    }
+
+    @Test
+    fun classifyGroqHttpErrorDistinguishes401From403VpnFirewallBlock() {
+        val err401 = GroqTranscriber.classifyHttpError(401, """{"error":{"message":"Invalid API Key"}}""")
+        assertTrue("Expected 401 message to mention invalid key: $err401", err401.contains("Invalid Groq API key"))
+
+        val err403Html = GroqTranscriber.classifyHttpError(403, "<html><title>Access Denied</title>Cloudflare</html>")
+        assertTrue("Expected 403 firewall message to mention HTTP 403: $err403Html", err403Html.contains("HTTP 403"))
+        assertTrue("Expected 403 firewall message to mention VPN by Google: $err403Html", err403Html.contains("VPN by Google"))
+
+        val err403Json = GroqTranscriber.classifyHttpError(403, """{"error":{"message":"Model not permitted"}}""")
+        assertTrue("Expected 403 JSON message to preserve detail: $err403Json", err403Json.contains("Model not permitted"))
+        assertTrue("Expected 403 JSON message to include VPN hint: $err403Json", err403Json.contains("VPN by Google"))
+
+        val err429 = GroqTranscriber.classifyHttpError(429, """{"error":{"message":"Rate limit exceeded"}}""")
+        assertTrue("Expected 429 message to mention rate limit: $err429", err429.contains("rate limit"))
+    }
+
     private fun writeChunk(out: ByteArrayOutputStream, id: String, payload: ByteArray) {
         out.write(id.toByteArray(Charsets.US_ASCII))
         out.write(intLE(payload.size))

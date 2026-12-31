@@ -26,30 +26,26 @@ class GroqTranscriber {
         .build()
 
     suspend fun verifyApiKey(apiKey: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val trimmed = apiKey.trim()
-        if (trimmed.isBlank()) {
+        val cleaned = sanitizeApiKey(apiKey)
+        if (cleaned.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("API key cannot be empty"))
         }
 
         try {
             val request = Request.Builder()
                 .url(MODELS_URL)
-                .header("Authorization", "Bearer $trimmed")
+                .header("Authorization", "Bearer $cleaned")
                 .header("User-Agent", "Harkenizer-Android/1.0")
                 .get()
                 .build()
 
             client.newCall(request).execute().use { response ->
                 val bodyStr = response.body?.string().orEmpty()
-                when {
-                    response.isSuccessful -> Result.success(Unit)
-                    response.code == 401 || response.code == 403 ->
-                        Result.failure(
-                            IllegalStateException("Invalid Groq API key. Get a free key at console.groq.com")
-                        )
-                    else -> Result.failure(
-                        IllegalStateException(extractErrorMessage(response.code, bodyStr))
-                    )
+                if (response.isSuccessful) {
+                    Result.success(Unit)
+                } else {
+                    Log.w(TAG, "Groq request failed HTTP ${response.code}: ${bodyStr.take(200)}")
+                    Result.failure(IllegalStateException(classifyHttpError(response.code, bodyStr)))
                 }
             }
         } catch (e: Exception) {
@@ -62,8 +58,8 @@ class GroqTranscriber {
         apiKey: String,
         model: String = MODEL_WHISPER_LARGE_V3_TURBO
     ): Result<String> = withContext(Dispatchers.IO) {
-        val trimmed = apiKey.trim()
-        if (trimmed.isBlank()) {
+        val cleaned = sanitizeApiKey(apiKey)
+        if (cleaned.isBlank()) {
             return@withContext Result.failure(
                 IllegalArgumentException("Add a free Groq API key in Settings → On-Device Speech Model")
             )
@@ -75,14 +71,14 @@ class GroqTranscriber {
         }
 
         if (wavFile.length() <= MAX_DIRECT_UPLOAD_BYTES) {
-            return@withContext uploadWavBytes(wavFile.readBytes(), trimmed, model)
+            return@withContext uploadWavBytes(wavFile.readBytes(), cleaned, model)
         }
 
         val samples = OfflineSttAudioUtils.readWav16kMonoToFloatArray(wavFile)
         if (samples.isEmpty()) {
             return@withContext Result.failure(IllegalStateException("Audio file contains no samples"))
         }
-        transcribeFloatChunks(samples, trimmed, model)
+        transcribeFloatChunks(samples, cleaned, model)
     }
 
     suspend fun transcribePcm16k(
@@ -90,8 +86,8 @@ class GroqTranscriber {
         apiKey: String,
         model: String = MODEL_WHISPER_LARGE_V3_TURBO
     ): Result<String> = withContext(Dispatchers.IO) {
-        val trimmed = apiKey.trim()
-        if (trimmed.isBlank()) {
+        val cleaned = sanitizeApiKey(apiKey)
+        if (cleaned.isBlank()) {
             return@withContext Result.failure(
                 IllegalArgumentException("Add a free Groq API key in Settings → On-Device Speech Model")
             )
@@ -101,7 +97,7 @@ class GroqTranscriber {
         }
 
         val samples = OfflineSttAudioUtils.pcm16ShortsToFloatArray(pcmSamples)
-        transcribeFloatChunks(samples, trimmed, model)
+        transcribeFloatChunks(samples, cleaned, model)
     }
 
     private fun transcribeFloatChunks(
@@ -163,13 +159,8 @@ class GroqTranscriber {
             client.newCall(request).execute().use { response ->
                 val bodyStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val message = when (response.code) {
-                        401, 403 -> "Invalid Groq API key. Create a free key at console.groq.com"
-                        413 -> "Audio chunk exceeded Groq's 25 MB upload limit"
-                        429 -> "Groq free-tier rate limit reached — retry shortly or use on-device Parakeet/Whisper"
-                        else -> extractErrorMessage(response.code, bodyStr)
-                    }
-                    return Result.failure(IllegalStateException(message))
+                    Log.w(TAG, "Groq request failed HTTP ${response.code}: ${bodyStr.take(200)}")
+                    return Result.failure(IllegalStateException(classifyHttpError(response.code, bodyStr)))
                 }
 
                 val parsed = OfflineSttAudioUtils.parseGroqTranscriptionResponse(bodyStr)
@@ -185,15 +176,6 @@ class GroqTranscriber {
         }
     }
 
-    private fun extractErrorMessage(code: Int, bodyStr: String): String {
-        return try {
-            val msg = JSONObject(bodyStr).optJSONObject("error")?.optString("message").orEmpty()
-            if (msg.isNotBlank()) "Groq HTTP $code: $msg" else "Groq HTTP $code"
-        } catch (_: Exception) {
-            "Groq HTTP $code"
-        }
-    }
-
     companion object {
         private const val TAG = "GroqTranscriber"
         private const val SAMPLE_RATE = 16000
@@ -202,5 +184,46 @@ class GroqTranscriber {
         const val MODEL_WHISPER_LARGE_V3_TURBO = "whisper-large-v3-turbo"
         const val MAX_DIRECT_UPLOAD_BYTES = 24L * 1024L * 1024L
         const val MAX_CHUNK_SECONDS = 600
+
+        /** Removes leading, trailing, and embedded whitespace/newlines from pasted API keys. */
+        fun sanitizeApiKey(apiKey: String): String = apiKey.replace(Regex("\\s+"), "")
+
+        /** Maps Groq HTTP error responses to clear user-facing diagnostics. */
+        fun classifyHttpError(code: Int, bodyStr: String): String = when (code) {
+            401 -> "Invalid Groq API key. Create a free key at console.groq.com/login"
+            403 -> {
+                val jsonMsg = try {
+                    JSONObject(bodyStr).optJSONObject("error")?.optString("message").orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                val lower = bodyStr.lowercase()
+                val msgLower = jsonMsg.lowercase()
+                val isFirewallBlock = jsonMsg.isBlank() ||
+                    lower.contains("access denied") ||
+                    lower.contains("cloudflare") ||
+                    lower.contains("<html") ||
+                    lower.contains("network settings") ||
+                    msgLower.contains("access denied") ||
+                    msgLower.contains("network settings")
+                if (isFirewallBlock) {
+                    "Blocked by Groq firewall (HTTP 403 — usually VPN by Google or another VPN). Exclude Harkenizer in VPN settings, pause VPN, or use offline Parakeet 0.6B / Whisper."
+                } else {
+                    "Groq HTTP 403: $jsonMsg (if VPN by Google or another VPN is active, exclude Harkenizer in VPN settings or use offline Parakeet/Whisper)"
+                }
+            }
+            413 -> "Audio chunk exceeded Groq's 25 MB upload limit"
+            429 -> "Groq free-tier rate limit reached — retry shortly or use on-device Parakeet/Whisper"
+            else -> extractErrorMessage(code, bodyStr)
+        }
+
+        private fun extractErrorMessage(code: Int, bodyStr: String): String {
+            return try {
+                val msg = JSONObject(bodyStr).optJSONObject("error")?.optString("message").orEmpty()
+                if (msg.isNotBlank()) "Groq HTTP $code: $msg" else "Groq HTTP $code"
+            } catch (_: Exception) {
+                "Groq HTTP $code"
+            }
+        }
     }
 }

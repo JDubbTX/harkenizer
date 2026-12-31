@@ -41,6 +41,7 @@ import com.harkenizer.app.integrations.DirectIntegrationsState
 import com.harkenizer.app.mcp.McpAuthType
 import com.harkenizer.app.mcp.McpServerConfig
 import com.harkenizer.app.service.OmiForegroundService
+import com.harkenizer.app.stt.GroqTranscriber
 import com.harkenizer.app.stt.ModelStatus
 import com.harkenizer.app.stt.OfflineModelStatus
 import com.harkenizer.app.voice.SpeakerSegment
@@ -643,15 +644,19 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun resetGroqApiKeyTestState() {
+        _groqApiKeyTestState.value = ApiKeyTestState.Idle
+    }
+
     fun saveAndVerifyGroqApiKey(key: String) = viewModelScope.launch {
-        val trimmed = key.trim()
-        app.settingsRepository.setGroqApiKey(trimmed)
-        if (trimmed.isBlank()) {
+        val cleaned = GroqTranscriber.sanitizeApiKey(key)
+        app.settingsRepository.setGroqApiKey(cleaned)
+        if (cleaned.isBlank()) {
             _groqApiKeyTestState.value = ApiKeyTestState.Idle
             return@launch
         }
         _groqApiKeyTestState.value = ApiKeyTestState.Testing
-        val res = app.groqTranscriber.verifyApiKey(trimmed)
+        val res = app.groqTranscriber.verifyApiKey(cleaned)
         _groqApiKeyTestState.value = res.fold(
             onSuccess = { ApiKeyTestState.Valid },
             onFailure = { ApiKeyTestState.Invalid(it.message ?: "Could not verify Groq key") }

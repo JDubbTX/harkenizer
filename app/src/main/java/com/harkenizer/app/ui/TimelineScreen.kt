@@ -92,11 +92,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harkenizer.app.audio.PlaybackState
 import com.harkenizer.app.data.AutoSummarySchedule
 import com.harkenizer.app.data.DefaultCategories
+import com.harkenizer.app.data.HighAccuracySttModel
 import com.harkenizer.app.data.SummaryStatus
 import com.harkenizer.app.data.TranscriptEntity
 import com.harkenizer.app.data.TranscriptSource
 import com.harkenizer.app.gemini.NanoStatus
 import com.harkenizer.app.integrations.ShareHelper
+import com.harkenizer.app.stt.OfflineModelStatus
 import com.harkenizer.app.ui.theme.AmberAccent
 import com.harkenizer.app.ui.timeline.AssignSpeakerVoiceDialog
 import com.harkenizer.app.ui.timeline.ScriptTranscriptView
@@ -126,6 +128,7 @@ fun TimelineScreen(
     val focusedRecordingId by viewModel.focusedRecordingId.collectAsStateWithLifecycle()
     val queuedSummaryCount by viewModel.queuedSummaryCount.collectAsStateWithLifecycle()
     val nanoSpeechStatus by viewModel.nanoSpeechStatus.collectAsStateWithLifecycle()
+    val highAccuracyStatuses by viewModel.highAccuracySttStatuses.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val listState = rememberLazyListState()
     var highlightedRecordingId by remember { mutableStateOf<Long?>(null) }
@@ -618,10 +621,17 @@ fun TimelineScreen(
         )
     }
 
-    // Re-transcribe Recording Dialog (Gemini Cloud API vs On-Device Gemini Nano)
+    // Re-transcribe Recording Dialog (Gemini Cloud API vs High-Accuracy Local vs Gemini Nano)
     retranscribingItem?.let { item ->
         val hasApiKey = settings.geminiApiKey.isNotBlank()
         val isNanoSpeechSupported = nanoSpeechStatus !is NanoStatus.Unavailable
+        val activeHdModel = settings.highAccuracySttModel
+            .takeIf { it != HighAccuracySttModel.NONE && highAccuracyStatuses[it] is OfflineModelStatus.Ready }
+            ?: listOf(
+                HighAccuracySttModel.PARAKEET_TDT_V2,
+                HighAccuracySttModel.WHISPER_SMALL_EN,
+                HighAccuracySttModel.WHISPER_BASE_EN
+            ).firstOrNull { highAccuracyStatuses[it] is OfflineModelStatus.Ready }
         AlertDialog(
             onDismissRequest = { retranscribingItem = null },
             containerColor = MaterialTheme.colorScheme.surface,
@@ -642,6 +652,59 @@ fun TimelineScreen(
                     )
 
                     Button(
+                        onClick = {
+                            viewModel.retranscribeWithLocalHighAccuracy(item.id)
+                            retranscribingItem = null
+                        },
+                        enabled = activeHdModel != null,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (activeHdModel != null) {
+                                "${activeHdModel.shortLabel} (Free On-Device HD)"
+                            } else {
+                                "Parakeet / Whisper HD (Download in Settings)"
+                            }
+                        )
+                    }
+                    Text(
+                        text = if (activeHdModel != null) {
+                            "100% free & offline high-accuracy transcription via ${activeHdModel.label}, then summarizes with your active processing mode."
+                        } else {
+                            "Download NVIDIA Parakeet 0.6B or OpenAI Whisper in Settings → Transcription for free offline HD transcription."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    val hasGroqKey = settings.groqApiKey.isNotBlank()
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.retranscribeWithGroq(item.id)
+                            retranscribingItem = null
+                        },
+                        enabled = hasGroqKey,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (hasGroqKey) {
+                                "Groq Whisper Turbo (Free Cloud)"
+                            } else {
+                                "Groq Whisper Turbo (Add Free Key)"
+                            }
+                        )
+                    }
+                    Text(
+                        text = if (hasGroqKey) {
+                            "Blazing-fast free Whisper Large-v3 Turbo via Groq, then summarizes with your active mode."
+                        } else {
+                            "Add a free Groq API key in Settings → API Keys."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedButton(
                         onClick = {
                             viewModel.retranscribeWithCloudApi(item.id)
                             retranscribingItem = null

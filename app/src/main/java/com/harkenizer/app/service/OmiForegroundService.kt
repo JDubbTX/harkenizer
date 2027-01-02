@@ -26,6 +26,7 @@ import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.ble.OmiButtonEvent
 import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.AutoSummarySchedule
+import com.harkenizer.app.data.HighAccuracySttModel
 import com.harkenizer.app.data.LiveVoiceMode
 import com.harkenizer.app.data.ProcessingMode
 import com.harkenizer.app.data.SummaryStatus
@@ -127,6 +128,18 @@ class OmiForegroundService : Service() {
                     serviceScope.launch { retranscribeAndSummarizeWithNano(id) }
                 }
             }
+            ACTION_RETRANSCRIBE_LOCAL_HD -> {
+                val id = intent.getLongExtra(EXTRA_TRANSCRIPT_ID, -1L)
+                if (id > 0L) {
+                    serviceScope.launch { retranscribeAndSummarizeWithLocalHd(id) }
+                }
+            }
+            ACTION_RETRANSCRIBE_GROQ -> {
+                val id = intent.getLongExtra(EXTRA_TRANSCRIPT_ID, -1L)
+                if (id > 0L) {
+                    serviceScope.launch { retranscribeAndSummarizeWithGroq(id) }
+                }
+            }
             ACTION_CONNECT_DEVICE -> {
                 val address = intent.getStringExtra(EXTRA_DEVICE_ADDRESS)
                 val name = intent.getStringExtra(EXTRA_DEVICE_NAME)
@@ -151,6 +164,7 @@ class OmiForegroundService : Service() {
             app.liveSession.stop(playEndTone = false)
         }
         app.transcriber.setPaused(false)
+        app.highAccuracyStt.release()
         app.bleManager.disconnect()
         releaseWakeLock()
         serviceScope.cancel()
@@ -173,8 +187,10 @@ class OmiForegroundService : Service() {
             )
             app.bleManager.setAutoReconnect(settings.autoReconnect)
 
-            // Initialize Sherpa-ONNX immediately if model is already downloaded
-            app.modelDownloadManager.getReadyPaths()?.let { paths ->
+            // Initialize Sherpa-ONNX immediately if selected (or any) live model is already downloaded
+            app.modelDownloadManager.setActiveModel(settings.liveSttModel)
+            (app.modelDownloadManager.getReadyPaths(settings.liveSttModel)
+                ?: app.modelDownloadManager.firstInstalledPaths())?.let { paths ->
                 if (!app.transcriber.isInitialized.value) {
                     app.transcriber.initialize(paths)
                 }
@@ -220,10 +236,11 @@ class OmiForegroundService : Service() {
             }
         }
 
-        // 3. Save every real-conversation transcript locally as QUEUED for the batch summary schedule
+        // 3. Save every real-conversation transcript locally as QUEUED for the batch summary schedule,
+        //    then optionally refine it offline with the selected high-accuracy model (Parakeet/Whisper).
         serviceScope.launch {
             app.transcriber.completedTranscripts.collect { completed ->
-                app.database.transcriptDao().insert(
+                val insertedId = app.database.transcriptDao().insert(
                     TranscriptEntity(
                         transcript = completed.text,
                         durationSeconds = completed.durationSeconds,
@@ -236,6 +253,52 @@ class OmiForegroundService : Service() {
                         audioFilePath = completed.audioFilePath
                     )
                 )
+
+                val audioPath = completed.audioFilePath
+                if (!audioPath.isNullOrBlank()) {
+                    val settings = app.settingsRepository.getSettings()
+                    val hdModel = settings.highAccuracySttModel
+                    if (hdModel == HighAccuracySttModel.GROQ_WHISPER_TURBO && settings.groqApiKey.isNotBlank()) {
+                        serviceScope.launch {
+                            val wavFile = File(audioPath)
+                            if (wavFile.exists()) {
+                                val refinedRes = app.groqTranscriber.transcribeWavFile(wavFile, settings.groqApiKey)
+                                val refinedText = refinedRes.getOrNull()
+                                if (!refinedText.isNullOrBlank()) {
+                                    app.database.transcriptDao()
+                                        .updateTranscriptAndSpeakers(insertedId, refinedText, null)
+                                    Log.i(TAG, "Auto-refined transcript #$insertedId with ${hdModel.key}")
+                                } else {
+                                    Log.w(
+                                        TAG,
+                                        "Auto-refine skipped for #$insertedId (${hdModel.key}): ${refinedRes.exceptionOrNull()?.message}"
+                                    )
+                                }
+                            }
+                        }
+                    } else if (!hdModel.isCloud &&
+                        hdModel != HighAccuracySttModel.NONE &&
+                        app.highAccuracyStt.isInstalled(hdModel)
+                    ) {
+                        serviceScope.launch {
+                            val wavFile = File(audioPath)
+                            if (wavFile.exists()) {
+                                val refinedRes = app.highAccuracyStt.transcribeWavFile(wavFile, hdModel)
+                                val refinedText = refinedRes.getOrNull()
+                                if (!refinedText.isNullOrBlank()) {
+                                    app.database.transcriptDao()
+                                        .updateTranscriptAndSpeakers(insertedId, refinedText, null)
+                                    Log.i(TAG, "Auto-refined transcript #$insertedId with ${hdModel.key}")
+                                } else {
+                                    Log.w(
+                                        TAG,
+                                        "Auto-refine skipped for #$insertedId (${hdModel.key}): ${refinedRes.exceptionOrNull()?.message}"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -723,6 +786,94 @@ class OmiForegroundService : Service() {
         }
     }
 
+    private suspend fun retranscribeAndSummarizeWithLocalHd(id: Long) {
+        if (!inFlightSummaryIds.add(id)) return
+        try {
+            val dao = app.database.transcriptDao()
+            val entry = dao.getById(id) ?: return
+            val audioPath = entry.audioFilePath
+            if (audioPath.isNullOrBlank() || !File(audioPath).exists()) {
+                dao.updateStatus(id, SummaryStatus.ERROR, "Audio file missing for re-transcription")
+                return
+            }
+
+            val settings = app.settingsRepository.getSettings()
+            val targetModel = settings.highAccuracySttModel
+                .takeIf { it != HighAccuracySttModel.NONE && !it.isCloud && app.highAccuracyStt.isInstalled(it) }
+                ?: app.highAccuracyStt.firstInstalledModel()
+
+            if (targetModel == null) {
+                dao.updateStatus(
+                    id,
+                    SummaryStatus.ERROR,
+                    "Download Parakeet or Whisper in Settings first"
+                )
+                return
+            }
+
+            dao.updateStatus(id, SummaryStatus.SUMMARIZING, null)
+            val sttRes = app.highAccuracyStt.transcribeWavFile(File(audioPath), targetModel)
+            val refinedTranscript = sttRes.getOrNull()
+            if (refinedTranscript.isNullOrBlank()) {
+                dao.updateStatus(
+                    id,
+                    SummaryStatus.ERROR,
+                    sttRes.exceptionOrNull()?.message ?: "${targetModel.shortLabel} transcription failed"
+                )
+                return
+            }
+
+            dao.updateTranscriptAndSpeakers(id, refinedTranscript, null)
+            dao.updateStatus(id, SummaryStatus.QUEUED, null)
+        } finally {
+            inFlightSummaryIds.remove(id)
+        }
+        // Re-summarize using the user's active ProcessingMode (Nano or Cloud API)
+        summarizeTranscriptById(id, forceCloudAudio = false)
+    }
+
+    private suspend fun retranscribeAndSummarizeWithGroq(id: Long) {
+        if (!inFlightSummaryIds.add(id)) return
+        try {
+            val dao = app.database.transcriptDao()
+            val entry = dao.getById(id) ?: return
+            val audioPath = entry.audioFilePath
+            if (audioPath.isNullOrBlank() || !File(audioPath).exists()) {
+                dao.updateStatus(id, SummaryStatus.ERROR, "Audio file missing for re-transcription")
+                return
+            }
+
+            val settings = app.settingsRepository.getSettings()
+            if (settings.groqApiKey.isBlank()) {
+                dao.updateStatus(
+                    id,
+                    SummaryStatus.ERROR,
+                    "Add a free Groq API key in Settings → API Keys"
+                )
+                return
+            }
+
+            dao.updateStatus(id, SummaryStatus.SUMMARIZING, null)
+            val sttRes = app.groqTranscriber.transcribeWavFile(File(audioPath), settings.groqApiKey)
+            val refinedTranscript = sttRes.getOrNull()
+            if (refinedTranscript.isNullOrBlank()) {
+                dao.updateStatus(
+                    id,
+                    SummaryStatus.ERROR,
+                    sttRes.exceptionOrNull()?.message ?: "Groq Whisper transcription failed"
+                )
+                return
+            }
+
+            dao.updateTranscriptAndSpeakers(id, refinedTranscript, null)
+            dao.updateStatus(id, SummaryStatus.QUEUED, null)
+        } finally {
+            inFlightSummaryIds.remove(id)
+        }
+        // Re-summarize using the user's active ProcessingMode (Nano or Cloud API)
+        summarizeTranscriptById(id, forceCloudAudio = false)
+    }
+
     private suspend fun runQueuedSummaryBatch(force: Boolean = false) {
         if (!batchRunning.compareAndSet(false, true)) return
         try {
@@ -1086,6 +1237,8 @@ class OmiForegroundService : Service() {
         const val ACTION_RUN_SUMMARY_BATCH = "com.harkenizer.app.ACTION_RUN_SUMMARY_BATCH"
         const val ACTION_RETRANSCRIBE_CLOUD = "com.harkenizer.app.ACTION_RETRANSCRIBE_CLOUD"
         const val ACTION_RETRANSCRIBE_NANO = "com.harkenizer.app.ACTION_RETRANSCRIBE_NANO"
+        const val ACTION_RETRANSCRIBE_LOCAL_HD = "com.harkenizer.app.ACTION_RETRANSCRIBE_LOCAL_HD"
+        const val ACTION_RETRANSCRIBE_GROQ = "com.harkenizer.app.ACTION_RETRANSCRIBE_GROQ"
         const val ACTION_CONNECT_DEVICE = "com.harkenizer.app.ACTION_CONNECT_DEVICE"
 
         const val EXTRA_TRANSCRIPT_ID = "extra_transcript_id"
@@ -1159,6 +1312,22 @@ class OmiForegroundService : Service() {
         fun retranscribeWithNano(context: Context, transcriptId: Long) {
             val intent = Intent(context, OmiForegroundService::class.java).apply {
                 action = ACTION_RETRANSCRIBE_NANO
+                putExtra(EXTRA_TRANSCRIPT_ID, transcriptId)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun retranscribeWithLocalHighAccuracy(context: Context, transcriptId: Long) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_RETRANSCRIBE_LOCAL_HD
+                putExtra(EXTRA_TRANSCRIPT_ID, transcriptId)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun retranscribeWithGroq(context: Context, transcriptId: Long) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_RETRANSCRIBE_GROQ
                 putExtra(EXTRA_TRANSCRIPT_ID, transcriptId)
             }
             ContextCompat.startForegroundService(context, intent)

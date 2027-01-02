@@ -21,6 +21,8 @@ import com.harkenizer.app.mcp.McpClient
 import com.harkenizer.app.mcp.McpOAuthManager
 import com.harkenizer.app.mcp.McpRepository
 import com.harkenizer.app.stt.AlwaysOnTranscriber
+import com.harkenizer.app.stt.GroqTranscriber
+import com.harkenizer.app.stt.HighAccuracySttManager
 import com.harkenizer.app.stt.ModelDownloadManager
 import com.harkenizer.app.voice.VoiceProfileRepository
 import com.harkenizer.app.voice.VoiceSampleRecorder
@@ -35,6 +37,10 @@ class HarkenizerApp : Application() {
     lateinit var bleManager: OmiBleManager
         private set
     lateinit var modelDownloadManager: ModelDownloadManager
+        private set
+    lateinit var highAccuracyStt: HighAccuracySttManager
+        private set
+    lateinit var groqTranscriber: GroqTranscriber
         private set
     lateinit var wavRecorder: WavRecorder
         private set
@@ -76,6 +82,8 @@ class HarkenizerApp : Application() {
         usageTracker = UsageTracker(this)
         bleManager = OmiBleManager(this)
         modelDownloadManager = ModelDownloadManager(this)
+        highAccuracyStt = HighAccuracySttManager(this)
+        groqTranscriber = GroqTranscriber()
         wavRecorder = WavRecorder(this)
         audioPlayer = AudioPlayerManager(this)
         audioFileImporter = AudioFileImporter(this)

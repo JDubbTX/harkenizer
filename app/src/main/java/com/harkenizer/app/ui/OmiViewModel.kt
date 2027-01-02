@@ -11,6 +11,9 @@ import com.harkenizer.app.audio.PlaybackState
 import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.ble.OmiAudioCodec
 import com.harkenizer.app.ble.OmiButtonEvent
+import com.harkenizer.app.ble.PendantCaptureMode
+import com.harkenizer.app.ble.PendantStorageOverview
+import com.harkenizer.app.ble.PendantSyncSchedule
 import com.harkenizer.app.ble.ScannedOmiDevice
 import com.harkenizer.app.data.AppSettings
 import com.harkenizer.app.data.AutoSummarySchedule
@@ -139,6 +142,9 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
     val isUsingPhoneMic: StateFlow<Boolean> = app.bleManager.isUsingPhoneMic
     val availableExternalMics: StateFlow<List<AvailableExternalMic>> = app.bleManager.availableExternalMics
     val micPreference: StateFlow<MicInputPreference> = app.bleManager.micPreference
+    val hasStorageService: StateFlow<Boolean> = app.bleManager.hasStorageService
+    val firmwareRevision: StateFlow<String?> = app.bleManager.firmwareRevision
+    val pendantStorageOverview: StateFlow<PendantStorageOverview> = app.pendantStorageSyncManager.overview
 
     val modelStatus: StateFlow<ModelStatus> = app.modelDownloadManager.status
     val liveSttStatuses: StateFlow<Map<LiveSttModel, ModelStatus>> = app.modelDownloadManager.statuses
@@ -328,6 +334,9 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
                 val bleState = app.bleManager.connectionState.value
                 if (bleState == BleConnectionState.CONNECTED || bleState == BleConnectionState.STREAMING) {
                     app.bleManager.refreshConnection()
+                    if (app.bleManager.hasStorageService.value) {
+                        app.pendantStorageSyncManager.refreshInventory()
+                    }
                 } else if (settings.value.savedDeviceAddress.isNotBlank()) {
                     reconnectSavedDevice()
                 }
@@ -780,6 +789,58 @@ class OmiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setLowSubstanceRetentionDays(days: Int) = viewModelScope.launch {
         app.settingsRepository.setLowSubstanceRetentionDays(days)
+    }
+
+    // ---- Pendant Store & Sync Controls ----
+
+    fun setPendantCaptureMode(mode: PendantCaptureMode) = viewModelScope.launch {
+        app.settingsRepository.setPendantCaptureMode(mode)
+        app.bleManager.setLiveAudioStreamingDesired(mode == PendantCaptureMode.LIVE_STREAM)
+        if (mode == PendantCaptureMode.STORE_AND_SYNC && app.bleManager.hasStorageService.value) {
+            app.pendantStorageSyncManager.refreshInventory()
+        }
+    }
+
+    fun setPendantSyncSchedule(schedule: PendantSyncSchedule) = viewModelScope.launch {
+        app.settingsRepository.setPendantSyncSchedule(schedule)
+    }
+
+    fun setPendantSyncOnlyWhileCharging(enabled: Boolean) = viewModelScope.launch {
+        app.settingsRepository.setPendantSyncOnlyWhileCharging(enabled)
+    }
+
+    fun setAutoSyncPendantOnReconnect(enabled: Boolean) = viewModelScope.launch {
+        app.settingsRepository.setAutoSyncPendantOnReconnect(enabled)
+    }
+
+    fun setAutoClearPendantAfterSync(enabled: Boolean) = viewModelScope.launch {
+        app.settingsRepository.setAutoClearPendantAfterSync(enabled)
+    }
+
+    fun refreshPendantStorage() = viewModelScope.launch {
+        app.pendantStorageSyncManager.refreshInventory()
+    }
+
+    fun syncAllPendantRecordings() = viewModelScope.launch {
+        ensureServiceStarted()
+        app.pendantStorageSyncManager.syncAllPending()
+    }
+
+    fun downloadPendantRecording(recordingId: String) = viewModelScope.launch {
+        ensureServiceStarted()
+        app.pendantStorageSyncManager.downloadAndTranscribeRecording(recordingId)
+    }
+
+    fun cancelPendantSync() {
+        app.pendantStorageSyncManager.cancelSync()
+    }
+
+    fun deletePendantRecording(recordingId: String) = viewModelScope.launch {
+        app.pendantStorageSyncManager.deleteRecordingFromPendant(recordingId)
+    }
+
+    fun clearAllPendantStorage() = viewModelScope.launch {
+        app.pendantStorageSyncManager.clearAllPendantStorage()
     }
 
     fun setMonthlyBudgetUsd(usd: Double) = viewModelScope.launch {

@@ -82,6 +82,13 @@ class OmiAudioDecoder : WearableAudioDecoder {
         return completedFrame?.let { decodeFrame(it) }
     }
 
+    /**
+     * Decodes a single raw audio frame unpacked from pendant offline storage
+     * (without BLE packet-header reassembly).
+     */
+    @Synchronized
+    fun decodeRawFrame(payload: ByteArray): ShortArray? = decodeFrame(payload)
+
     private fun decodeFrame(payload: ByteArray): ShortArray? {
         if (payload.isEmpty()) return null
         return when (codec) {

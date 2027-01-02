@@ -18,7 +18,24 @@ object OmiProtocol {
     // Omi Settings & Hardware Control Service (CV1 / newer firmware)
     val SETTINGS_SERVICE_UUID: UUID = UUID.fromString("19b10010-e8f2-537e-4f6c-d104768a1214")
     val LED_DIM_RATIO_CHAR_UUID: UUID = UUID.fromString("19b10011-e8f2-537e-4f6c-d104768a1214")
+    val CHARGING_STATUS_CHAR_UUID: UUID = UUID.fromString("19b10013-e8f2-537e-4f6c-d104768a1214")
     val CAPTURE_MUTE_CHAR_UUID: UUID = UUID.fromString("19b10015-e8f2-537e-4f6c-d104768a1214")
+
+    // Omi Offline Storage Service (SD card / flash ring buffer / multi-file)
+    val STORAGE_SERVICE_UUID: UUID = UUID.fromString("30295780-4301-eabd-2904-2849adfeae43")
+    val STORAGE_DATA_STREAM_CHAR_UUID: UUID = UUID.fromString("30295781-4301-eabd-2904-2849adfeae43")
+    val STORAGE_READ_CONTROL_CHAR_UUID: UUID = UUID.fromString("30295782-4301-eabd-2904-2849adfeae43")
+
+    // Omi RTC Time Sync Service
+    val TIME_SYNC_SERVICE_UUID: UUID = UUID.fromString("19b10030-e8f2-537e-4f6c-d104768a1214")
+    val TIME_SYNC_WRITE_CHAR_UUID: UUID = UUID.fromString("19b10031-e8f2-537e-4f6c-d104768a1214")
+    val TIME_SYNC_READ_CHAR_UUID: UUID = UUID.fromString("19b10032-e8f2-537e-4f6c-d104768a1214")
+
+    // Standard Device Information Service (DIS)
+    val DEVICE_INFO_SERVICE_UUID: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
+    val MODEL_NUMBER_CHAR_UUID: UUID = UUID.fromString("00002a24-0000-1000-8000-00805f9b34fb")
+    val FIRMWARE_REVISION_CHAR_UUID: UUID = UUID.fromString("00002a26-0000-1000-8000-00805f9b34fb")
+    val HARDWARE_REVISION_CHAR_UUID: UUID = UUID.fromString("00002a27-0000-1000-8000-00805f9b34fb")
 
     // Standard Battery Service
     val BATTERY_SERVICE_UUID: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")

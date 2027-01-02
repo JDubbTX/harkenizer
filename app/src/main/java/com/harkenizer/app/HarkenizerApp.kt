@@ -5,6 +5,7 @@ import com.harkenizer.app.audio.AudioFileImporter
 import com.harkenizer.app.audio.AudioPlayerManager
 import com.harkenizer.app.audio.WavRecorder
 import com.harkenizer.app.ble.OmiBleManager
+import com.harkenizer.app.ble.OmiStorageSyncManager
 import com.harkenizer.app.data.OmiDatabase
 import com.harkenizer.app.data.SettingsRepository
 import com.harkenizer.app.data.UsageTracker
@@ -35,6 +36,8 @@ class HarkenizerApp : Application() {
     lateinit var usageTracker: UsageTracker
         private set
     lateinit var bleManager: OmiBleManager
+        private set
+    lateinit var pendantStorageSyncManager: OmiStorageSyncManager
         private set
     lateinit var modelDownloadManager: ModelDownloadManager
         private set
@@ -103,5 +106,13 @@ class HarkenizerApp : Application() {
         directCloudTools = DirectCloudTools(directIntegrationsRepository, directOAuthManager)
         voiceProfileRepository = VoiceProfileRepository(this)
         voiceSampleRecorder = VoiceSampleRecorder(this, bleManager)
+        pendantStorageSyncManager = OmiStorageSyncManager(
+            context = this,
+            bleManager = bleManager,
+            settingsRepository = settingsRepository,
+            database = database,
+            highAccuracyStt = highAccuracyStt,
+            transcriber = transcriber
+        )
     }
 }

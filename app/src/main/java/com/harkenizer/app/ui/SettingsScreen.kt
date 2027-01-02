@@ -95,6 +95,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.harkenizer.app.BuildConfig
 import com.harkenizer.app.ble.BleConnectionState
+import com.harkenizer.app.ble.PendantCaptureMode
+import com.harkenizer.app.ble.PendantSyncSchedule
 import com.harkenizer.app.data.AppSettings
 import com.harkenizer.app.data.AutoSummarySchedule
 import com.harkenizer.app.data.ColorTheme
@@ -152,6 +154,8 @@ fun SettingsScreen(
     val voiceRecorderState by viewModel.voiceRecorderState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val hasStorageService by viewModel.hasStorageService.collectAsStateWithLifecycle()
+    val pendantStorageOverview by viewModel.pendantStorageOverview.collectAsStateWithLifecycle()
     val storageSummary by viewModel.recordingStorageSummary.collectAsStateWithLifecycle()
     val digestGenState by viewModel.digestGenerationState.collectAsStateWithLifecycle()
     val directIntegrations by viewModel.directIntegrations.collectAsStateWithLifecycle()
@@ -1346,7 +1350,7 @@ fun SettingsScreen(
         item {
             SettingsSectionCard(
                 title = "Recording & Pendant",
-                subtitle = "${settings.silenceTimeoutSeconds}s silence • ${if (serviceRunning) "Service running" else "Service stopped"}",
+                subtitle = "${settings.pendantCaptureMode.shortLabel} • ${settings.silenceTimeoutSeconds}s silence • ${if (serviceRunning) "Service running" else "Service stopped"}",
                 icon = Icons.Rounded.BluetoothAudio,
                 expanded = "pendant" in expandedSections,
                 onToggle = { toggleSection("pendant") }
@@ -1396,6 +1400,90 @@ fun SettingsScreen(
                         onValueChange = { viewModel.setMinConversationSeconds(it.toInt()) },
                         valueRange = 3f..45f
                     )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                Text(
+                    text = "Pendant Capture & Offline Sync",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    PendantCaptureMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.pendantCaptureMode == mode,
+                            onClick = { viewModel.setPendantCaptureMode(mode) },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+                Text(
+                    text = settings.pendantCaptureMode.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Text(
+                    text = "Auto-Sync Schedule",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    PendantSyncSchedule.entries.forEach { schedule ->
+                        FilterChip(
+                            selected = settings.pendantSyncSchedule == schedule,
+                            onClick = { viewModel.setPendantSyncSchedule(schedule) },
+                            label = { Text(schedule.label) }
+                        )
+                    }
+                }
+
+                if (settings.pendantSyncSchedule.intervalMs > 0L) {
+                    ToggleRow(
+                        title = "Only auto-sync while charging",
+                        subtitle = "Wait until the phone is plugged in before starting scheduled pendant transfers.",
+                        checked = settings.pendantSyncOnlyWhileCharging,
+                        onCheckedChange = { viewModel.setPendantSyncOnlyWhileCharging(it) }
+                    )
+                }
+
+                ToggleRow(
+                    title = "Auto-sync out-of-range recordings on reconnect",
+                    subtitle = "Automatically recover audio saved on the pendant while disconnected from Bluetooth.",
+                    checked = settings.autoSyncPendantOnReconnect,
+                    onCheckedChange = { viewModel.setAutoSyncPendantOnReconnect(it) }
+                )
+
+                ToggleRow(
+                    title = "Clear pendant storage after successful sync",
+                    subtitle = "Only frees onboard storage after audio is saved to the phone and inserted into the database.",
+                    checked = settings.autoClearPendantAfterSync,
+                    onCheckedChange = { viewModel.setAutoClearPendantAfterSync(it) }
+                )
+
+                if (hasStorageService &&
+                    (connectionState == BleConnectionState.CONNECTED || connectionState == BleConnectionState.STREAMING)
+                ) {
+                    FilledTonalButton(
+                        onClick = { viewModel.syncAllPendantRecordings() },
+                        enabled = !pendantStorageOverview.isSyncing,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (pendantStorageOverview.isSyncing) {
+                                "Syncing Pendant (${(pendantStorageOverview.overallProgress * 100).toInt()}%)..."
+                            } else {
+                                "Sync Pendant Storage Now"
+                            }
+                        )
+                    }
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)

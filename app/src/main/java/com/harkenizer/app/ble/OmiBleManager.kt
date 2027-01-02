@@ -21,6 +21,7 @@ import android.util.Log
 import com.harkenizer.app.audio.AudioInputRouter
 import com.harkenizer.app.audio.AvailableExternalMic
 import com.harkenizer.app.audio.MicInputPreference
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -113,6 +115,24 @@ class OmiBleManager(private val context: Context) {
     )
     val buttonEventFlow: SharedFlow<OmiButtonEvent> = _buttonEventFlow.asSharedFlow()
 
+    private val _firmwareRevision = MutableStateFlow<String?>(null)
+    val firmwareRevision: StateFlow<String?> = _firmwareRevision.asStateFlow()
+
+    private val _hardwareRevision = MutableStateFlow<String?>(null)
+    val hardwareRevision: StateFlow<String?> = _hardwareRevision.asStateFlow()
+
+    private val _hasStorageService = MutableStateFlow(false)
+    val hasStorageService: StateFlow<Boolean> = _hasStorageService.asStateFlow()
+
+    private val _isAudioStreamingEnabled = MutableStateFlow(false)
+    val isAudioStreamingEnabled: StateFlow<Boolean> = _isAudioStreamingEnabled.asStateFlow()
+
+    private val _storageNotificationFlow = MutableSharedFlow<ByteArray>(
+        replay = 0,
+        extraBufferCapacity = 512
+    )
+    val storageNotificationFlow: SharedFlow<ByteArray> = _storageNotificationFlow.asSharedFlow()
+
     private var gatt: BluetoothGatt? = null
     private var scanJob: Job? = null
     private var reconnectJob: Job? = null
@@ -122,11 +142,24 @@ class OmiBleManager(private val context: Context) {
     private var shouldAutoReconnect = true
     private var targetAddress: String? = null
     private var targetName: String? = null
+    @Volatile
+    private var desiredLiveAudioStreaming = true
+    @Volatile
+    private var temporaryLiveAudioOverride = false
 
     private sealed class GattOp(var retriesLeft: Int = 1) {
-        data class ReadChar(val characteristic: BluetoothGattCharacteristic) : GattOp()
-        data class WriteChar(val characteristic: BluetoothGattCharacteristic, val payload: ByteArray) : GattOp()
+        data class ReadChar(
+            val characteristic: BluetoothGattCharacteristic,
+            val onComplete: CompletableDeferred<ByteArray?>? = null
+        ) : GattOp()
+        data class WriteChar(
+            val characteristic: BluetoothGattCharacteristic,
+            val payload: ByteArray,
+            val writeType: Int = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+            val onComplete: CompletableDeferred<Boolean>? = null
+        ) : GattOp()
         data class EnableNotify(val characteristic: BluetoothGattCharacteristic) : GattOp()
+        data class DisableNotify(val characteristic: BluetoothGattCharacteristic) : GattOp()
     }
 
     private var savedLedDimRatio: Int = 100
@@ -135,6 +168,8 @@ class OmiBleManager(private val context: Context) {
     private val gattQueue = ConcurrentLinkedQueue<GattOp>()
     @Volatile
     private var gattBusy = false
+    @Volatile
+    private var activeGattOp: GattOp? = null
     private val serviceDiscoveryStarted = AtomicBoolean(false)
     private val servicesSetupDone = AtomicBoolean(false)
     private var mtuFallbackJob: Job? = null
@@ -403,6 +438,87 @@ class OmiBleManager(private val context: Context) {
     }
 
     /**
+     * Controls whether live audio GATT notifications should be subscribed on connected wearables.
+     * In Store & Sync mode this is false so Omi firmware saves audio to onboard storage while
+     * keeping BLE connected for buttons, battery level, and storage sync.
+     */
+    fun setLiveAudioStreamingDesired(enabled: Boolean) {
+        val changed = desiredLiveAudioStreaming != enabled
+        desiredLiveAudioStreaming = enabled
+        if (changed) {
+            applyDesiredAudioStreamingState()
+        }
+    }
+
+    /**
+     * Temporarily enables live audio streaming (e.g., during a Gemini Live 2-way voice call
+     * started while in Store & Sync mode) without altering the user's persisted capture mode.
+     */
+    fun setTemporaryLiveAudioOverride(active: Boolean) {
+        val changed = temporaryLiveAudioOverride != active
+        temporaryLiveAudioOverride = active
+        if (changed) {
+            applyDesiredAudioStreamingState()
+        }
+    }
+
+    private fun shouldSubscribeLiveAudio(): Boolean =
+        desiredLiveAudioStreaming || temporaryLiveAudioOverride
+
+    private fun applyDesiredAudioStreamingState() {
+        if (_isSimulating.value) return
+        val g = gatt ?: return
+        val state = _connectionState.value
+        if (state != BleConnectionState.CONNECTED && state != BleConnectionState.STREAMING) return
+        val audioChar = g.getService(activeDriver.primaryAudioServiceUuid)
+            ?.getCharacteristic(activeDriver.audioDataCharUuid) ?: return
+        val wantStreaming = shouldSubscribeLiveAudio()
+        if (wantStreaming && !_isAudioStreamingEnabled.value) {
+            Log.i(TAG, "Enabling live audio notifications on ${activeDriver.displayName}")
+            gattQueue.add(GattOp.EnableNotify(audioChar))
+            processNextGattOp(g)
+        } else if (!wantStreaming && _isAudioStreamingEnabled.value) {
+            Log.i(TAG, "Disabling live audio notifications (Store & Sync mode active)")
+            gattQueue.add(GattOp.DisableNotify(audioChar))
+            processNextGattOp(g)
+        }
+    }
+
+    /**
+     * Reads the Omi storage read/control characteristic (`30295782-...`) through the serialized GATT queue.
+     */
+    suspend fun readStorageControlCharacteristic(timeoutMs: Long = 5_000L): ByteArray? {
+        if (_isSimulating.value) return null
+        val g = gatt ?: return null
+        val char = g.getService(OmiProtocol.STORAGE_SERVICE_UUID)
+            ?.getCharacteristic(OmiProtocol.STORAGE_READ_CONTROL_CHAR_UUID) ?: return null
+        val deferred = CompletableDeferred<ByteArray?>()
+        gattQueue.add(GattOp.ReadChar(char, onComplete = deferred))
+        processNextGattOp(g)
+        return withTimeoutOrNull(timeoutMs) { deferred.await() }
+    }
+
+    /**
+     * Writes a command payload to the Omi storage data/control characteristic (`30295781-...`)
+     * through the serialized GATT queue.
+     */
+    suspend fun writeStorageCommand(payload: ByteArray, timeoutMs: Long = 5_000L): Boolean {
+        if (_isSimulating.value) return false
+        val g = gatt ?: return false
+        val char = g.getService(OmiProtocol.STORAGE_SERVICE_UUID)
+            ?.getCharacteristic(OmiProtocol.STORAGE_DATA_STREAM_CHAR_UUID) ?: return false
+        val writeType = if ((char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        }
+        val deferred = CompletableDeferred<Boolean>()
+        gattQueue.add(GattOp.WriteChar(char, payload, writeType = writeType, onComplete = deferred))
+        processNextGattOp(g)
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } == true
+    }
+
+    /**
      * Tells the connected wearable driver to reflect app-side pause/resume on hardware LEDs/mute.
      */
     fun setHardwarePaused(paused: Boolean) {
@@ -456,15 +572,37 @@ class OmiBleManager(private val context: Context) {
         }
     }
 
+    private fun cancelPendingOpCallbacks() {
+        val op = activeGattOp
+        activeGattOp = null
+        completeOpFailure(op)
+        while (true) {
+            val queued = gattQueue.poll() ?: break
+            completeOpFailure(queued)
+        }
+    }
+
+    private fun completeOpFailure(op: GattOp?) {
+        when (op) {
+            is GattOp.ReadChar -> op.onComplete?.complete(null)
+            is GattOp.WriteChar -> op.onComplete?.complete(false)
+            else -> Unit
+        }
+    }
+
     private fun closeGattInternal() {
         synchronized(gattLock) {
             mtuFallbackJob?.cancel()
             gattOpTimeoutJob?.cancel()
             serviceDiscoveryStarted.set(false)
             servicesSetupDone.set(false)
-            gattQueue.clear()
+            cancelPendingOpCallbacks()
             gattBusy = false
         }
+        _hasStorageService.value = false
+        _firmwareRevision.value = null
+        _hardwareRevision.value = null
+        _isAudioStreamingEnabled.value = false
         try {
             gatt?.disconnect()
             gatt?.close()
@@ -564,8 +702,27 @@ class OmiBleManager(private val context: Context) {
             }
 
             synchronized(gattLock) {
-                gattQueue.clear()
+                cancelPendingOpCallbacks()
                 gattBusy = false
+
+                // 0. Standard Device Information Service (firmware/hardware revision for storage protocol detection)
+                g.getService(OmiProtocol.DEVICE_INFO_SERVICE_UUID)?.let { dis ->
+                    dis.getCharacteristic(OmiProtocol.FIRMWARE_REVISION_CHAR_UUID)?.let { fwChar ->
+                        gattQueue.add(GattOp.ReadChar(fwChar))
+                    }
+                    dis.getCharacteristic(OmiProtocol.HARDWARE_REVISION_CHAR_UUID)?.let { hwChar ->
+                        gattQueue.add(GattOp.ReadChar(hwChar))
+                    }
+                }
+
+                // 0b. RTC Time Sync Service (so offline recordings carry accurate Unix timestamps)
+                g.getService(OmiProtocol.TIME_SYNC_SERVICE_UUID)
+                    ?.getCharacteristic(OmiProtocol.TIME_SYNC_WRITE_CHAR_UUID)
+                    ?.let { timeChar ->
+                        val payload = OmiStorageProtocol.encodeTimeSyncEpochSeconds(System.currentTimeMillis() / 1000L)
+                        gattQueue.add(GattOp.WriteChar(timeChar, payload))
+                        Log.i(TAG, "Queued RTC time sync to ${driver.displayName}")
+                    }
 
                 driver.audioCodecCharUuid?.let { codecUuid ->
                     audioService.getCharacteristic(codecUuid)
@@ -576,8 +733,15 @@ class OmiBleManager(private val context: Context) {
                     activeDecoder.setCodec(OmiAudioCodec.OPUS)
                 }
 
-                audioService.getCharacteristic(driver.audioDataCharUuid)?.let { audioChar ->
-                    gattQueue.add(GattOp.EnableNotify(audioChar))
+                // Subscribe to live audio ONLY when Live Streaming is desired (or Gemini Live override active).
+                // In Store & Sync mode we keep BLE connected without subscribing so Omi saves audio locally.
+                if (shouldSubscribeLiveAudio()) {
+                    audioService.getCharacteristic(driver.audioDataCharUuid)?.let { audioChar ->
+                        gattQueue.add(GattOp.EnableNotify(audioChar))
+                    }
+                } else {
+                    _isAudioStreamingEnabled.value = false
+                    Log.i(TAG, "Store & Sync mode: staying connected without live audio subscription")
                 }
 
                 // 2. Optional Hardware Button Service (single-tap Gemini Live / double-tap pause)
@@ -604,7 +768,19 @@ class OmiBleManager(private val context: Context) {
                     }
                 }
 
-                // 4. Standard / Driver Battery Service
+                // 4. Optional Omi Offline Storage Service (SD card / flash ring buffer / multi-file)
+                val storageService = g.getService(OmiProtocol.STORAGE_SERVICE_UUID)
+                val storageDataChar = storageService?.getCharacteristic(OmiProtocol.STORAGE_DATA_STREAM_CHAR_UUID)
+                val storageReadChar = storageService?.getCharacteristic(OmiProtocol.STORAGE_READ_CONTROL_CHAR_UUID)
+                if (storageDataChar != null && storageReadChar != null) {
+                    _hasStorageService.value = true
+                    gattQueue.add(GattOp.EnableNotify(storageDataChar))
+                    Log.i(TAG, "${driver.displayName} Offline Storage Service detected and subscribed")
+                } else {
+                    _hasStorageService.value = false
+                }
+
+                // 5. Standard / Driver Battery Service
                 val battSvcUuid = driver.batteryServiceUuid
                 val battCharUuid = driver.batteryLevelCharUuid
                 if (battSvcUuid != null && battCharUuid != null) {
@@ -629,8 +805,18 @@ class OmiBleManager(private val context: Context) {
             @Suppress("DEPRECATION")
             val value = characteristic.value ?: ByteArray(0)
             gattOpTimeoutJob?.cancel()
+            val completedOp = synchronized(gattLock) {
+                activeGattOp.also {
+                    activeGattOp = null
+                    gattBusy = false
+                }
+            }
+            if (completedOp is GattOp.ReadChar) {
+                completedOp.onComplete?.complete(
+                    if (status == BluetoothGatt.GATT_SUCCESS) value else null
+                )
+            }
             handleCharacteristicRead(characteristic.uuid, value, status)
-            synchronized(gattLock) { gattBusy = false }
             processNextGattOp(g)
         }
 
@@ -642,8 +828,18 @@ class OmiBleManager(private val context: Context) {
         ) {
             if (g !== gatt) return
             gattOpTimeoutJob?.cancel()
+            val completedOp = synchronized(gattLock) {
+                activeGattOp.also {
+                    activeGattOp = null
+                    gattBusy = false
+                }
+            }
+            if (completedOp is GattOp.ReadChar) {
+                completedOp.onComplete?.complete(
+                    if (status == BluetoothGatt.GATT_SUCCESS) value else null
+                )
+            }
             handleCharacteristicRead(characteristic.uuid, value, status)
-            synchronized(gattLock) { gattBusy = false }
             processNextGattOp(g)
         }
 
@@ -655,7 +851,15 @@ class OmiBleManager(private val context: Context) {
             if (g !== gatt) return
             Log.d(TAG, "Characteristic write complete for ${characteristic.uuid} status=$status")
             gattOpTimeoutJob?.cancel()
-            synchronized(gattLock) { gattBusy = false }
+            val completedOp = synchronized(gattLock) {
+                activeGattOp.also {
+                    activeGattOp = null
+                    gattBusy = false
+                }
+            }
+            if (completedOp is GattOp.WriteChar) {
+                completedOp.onComplete?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            }
             processNextGattOp(g)
         }
 
@@ -668,10 +872,26 @@ class OmiBleManager(private val context: Context) {
             val charUuid = descriptor.characteristic.uuid
             Log.d(TAG, "CCCD write complete for $charUuid status=$status")
             gattOpTimeoutJob?.cancel()
-            if (charUuid == activeDriver.audioDataCharUuid && status == BluetoothGatt.GATT_SUCCESS) {
-                _connectionState.value = BleConnectionState.STREAMING
+            val completedOp = synchronized(gattLock) {
+                activeGattOp.also {
+                    activeGattOp = null
+                    gattBusy = false
+                }
             }
-            synchronized(gattLock) { gattBusy = false }
+            if (charUuid == activeDriver.audioDataCharUuid && status == BluetoothGatt.GATT_SUCCESS) {
+                when (completedOp) {
+                    is GattOp.EnableNotify -> {
+                        _isAudioStreamingEnabled.value = true
+                        _connectionState.value = BleConnectionState.STREAMING
+                    }
+                    is GattOp.DisableNotify -> {
+                        _isAudioStreamingEnabled.value = false
+                        _audioLevel.value = 0f
+                        _connectionState.value = BleConnectionState.CONNECTED
+                    }
+                    else -> Unit
+                }
+            }
             processNextGattOp(g)
         }
 
@@ -702,13 +922,15 @@ class OmiBleManager(private val context: Context) {
             if (gattBusy || g !== gatt) return
             op = gattQueue.poll() ?: return
             gattBusy = true
+            activeGattOp = op
             gattOpTimeoutJob?.cancel()
         }
 
         val started = when (op) {
             is GattOp.ReadChar -> g.readCharacteristic(op.characteristic)
-            is GattOp.WriteChar -> writeCharacteristicCompat(g, op.characteristic, op.payload)
-            is GattOp.EnableNotify -> enableNotification(g, op.characteristic)
+            is GattOp.WriteChar -> writeCharacteristicCompat(g, op.characteristic, op.payload, op.writeType)
+            is GattOp.EnableNotify -> setNotificationEnabled(g, op.characteristic, enabled = true)
+            is GattOp.DisableNotify -> setNotificationEnabled(g, op.characteristic, enabled = false)
         }
 
         if (!started) {
@@ -718,6 +940,7 @@ class OmiBleManager(private val context: Context) {
                 scope.launch {
                     delay(250L)
                     synchronized(gattLock) {
+                        if (activeGattOp === op) activeGattOp = null
                         gattQueue.add(op)
                         gattBusy = false
                     }
@@ -725,22 +948,29 @@ class OmiBleManager(private val context: Context) {
                 }
             } else {
                 Log.w(TAG, "GATT op failed to initiate: $op")
-                synchronized(gattLock) { gattBusy = false }
+                synchronized(gattLock) {
+                    if (activeGattOp === op) activeGattOp = null
+                    gattBusy = false
+                }
+                completeOpFailure(op)
                 processNextGattOp(g)
             }
         } else {
             gattOpTimeoutJob = scope.launch {
                 delay(2_500L)
-                val timedOut = synchronized(gattLock) {
+                val timedOutOp = synchronized(gattLock) {
                     if (gatt === g && gattBusy) {
+                        val current = activeGattOp
+                        activeGattOp = null
                         gattBusy = false
-                        true
+                        current
                     } else {
-                        false
+                        null
                     }
                 }
-                if (timedOut) {
-                    Log.w(TAG, "GATT op timed out ($op) — advancing queue")
+                if (timedOutOp != null) {
+                    Log.w(TAG, "GATT op timed out ($timedOutOp) — advancing queue")
+                    completeOpFailure(timedOutOp)
                     processNextGattOp(g)
                 }
             }
@@ -750,32 +980,37 @@ class OmiBleManager(private val context: Context) {
     private fun writeCharacteristicCompat(
         g: BluetoothGatt,
         char: BluetoothGattCharacteristic,
-        payload: ByteArray
+        payload: ByteArray,
+        writeType: Int = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
     ): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeCharacteristic(
-                char,
-                payload,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            ) == BluetoothGatt.GATT_SUCCESS
+            g.writeCharacteristic(char, payload, writeType) == BluetoothGatt.GATT_SUCCESS
         } else {
             @Suppress("DEPRECATION")
             char.value = payload
-            char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            char.writeType = writeType
             @Suppress("DEPRECATION")
             g.writeCharacteristic(char)
         }
     }
 
-    private fun enableNotification(g: BluetoothGatt, char: BluetoothGattCharacteristic): Boolean {
-        if (!g.setCharacteristicNotification(char, true)) return false
+    private fun setNotificationEnabled(
+        g: BluetoothGatt,
+        char: BluetoothGattCharacteristic,
+        enabled: Boolean
+    ): Boolean {
+        if (!g.setCharacteristicNotification(char, enabled)) return false
         val cccd = char.getDescriptor(OmiProtocol.CCCD_UUID) ?: return false
+        val value = if (enabled) {
+            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        } else {
+            BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+        }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
-                BluetoothGatt.GATT_SUCCESS
+            g.writeDescriptor(cccd, value) == BluetoothGatt.GATT_SUCCESS
         } else {
             @Suppress("DEPRECATION")
-            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            cccd.value = value
             @Suppress("DEPRECATION")
             g.writeDescriptor(cccd)
         }
@@ -798,18 +1033,36 @@ class OmiBleManager(private val context: Context) {
                 if (ratio > 0) savedLedDimRatio = ratio
                 Log.i(TAG, "Omi LED dim ratio read: $ratio%")
             }
+            OmiProtocol.FIRMWARE_REVISION_CHAR_UUID -> {
+                val fw = value.toString(Charsets.UTF_8).trim('\u0000', ' ', '\r', '\n')
+                if (fw.isNotEmpty()) {
+                    _firmwareRevision.value = fw
+                    Log.i(TAG, "${activeDriver.displayName} firmware revision: $fw")
+                }
+            }
+            OmiProtocol.HARDWARE_REVISION_CHAR_UUID -> {
+                val hw = value.toString(Charsets.UTF_8).trim('\u0000', ' ', '\r', '\n')
+                if (hw.isNotEmpty()) {
+                    _hardwareRevision.value = hw
+                    Log.i(TAG, "${activeDriver.displayName} hardware revision: $hw")
+                }
+            }
         }
     }
 
     private fun handleCharacteristicChanged(uuid: UUID, value: ByteArray) {
         when (uuid) {
             activeDriver.audioDataCharUuid -> {
+                if (!shouldSubscribeLiveAudio()) return
                 if (_connectionState.value != BleConnectionState.STREAMING) {
                     _connectionState.value = BleConnectionState.STREAMING
                 }
                 val pcm = activeDecoder.onBlePacket(value) ?: return
                 _audioLevel.value = OmiAudioDecoder.computeNormalizedRms(pcm)
                 _pcmAudioFlow.tryEmit(pcm)
+            }
+            OmiProtocol.STORAGE_DATA_STREAM_CHAR_UUID -> {
+                _storageNotificationFlow.tryEmit(value)
             }
             activeDriver.buttonTriggerCharUuid -> {
                 val event = activeDriver.decodeButtonEvent(value)

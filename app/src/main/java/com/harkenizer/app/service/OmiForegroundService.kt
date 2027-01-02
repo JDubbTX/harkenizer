@@ -6,12 +6,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -24,6 +27,8 @@ import com.harkenizer.app.R
 import com.harkenizer.app.auto.HarkenizerAutoService
 import com.harkenizer.app.ble.BleConnectionState
 import com.harkenizer.app.ble.OmiButtonEvent
+import com.harkenizer.app.ble.PendantCaptureMode
+import com.harkenizer.app.ble.PendantSyncSchedule
 import com.harkenizer.app.data.DigestPeriodHelper
 import com.harkenizer.app.data.AutoSummarySchedule
 import com.harkenizer.app.data.HighAccuracySttModel
@@ -76,8 +81,35 @@ class OmiForegroundService : Service() {
     private var lastButtonTriggerMs: Long = 0L
     @Volatile
     private var resumePhoneMicAfterLive: Boolean = false
+    @Volatile
+    private var tempLiveAudioOverrideActive: Boolean = false
+    private var lastPowerReceiverRegistered: Boolean = false
     private val inFlightSummaryIds = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
     private val batchRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private val powerConnectedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_POWER_CONNECTED) return
+            serviceScope.launch {
+                val settings = app.settingsRepository.getSettings()
+                if (!app.bleManager.hasStorageService.value || app.bleManager.isUsingPhoneMic.value) return@launch
+                val schedule = settings.pendantSyncSchedule
+                val shouldSync = when {
+                    schedule == PendantSyncSchedule.ON_CHARGING -> true
+                    schedule.intervalMs > 0L && settings.pendantSyncOnlyWhileCharging ->
+                        (System.currentTimeMillis() - settings.lastPendantSyncMs) >= schedule.intervalMs
+                    else -> false
+                }
+                if (shouldSync) {
+                    Log.i(TAG, "Power connected -> refreshing & auto-syncing pendant storage")
+                    val overview = app.pendantStorageSyncManager.refreshInventory()
+                    if (overview.recordings.isNotEmpty() && !overview.isSyncing) {
+                        app.pendantStorageSyncManager.syncAllPending()
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -85,11 +117,15 @@ class OmiForegroundService : Service() {
         startForegroundSafely(buildNotification("Starting Harkenizer...", isLiveActive = false))
         _isRunning.value = true
 
-        acquireWakeLock()
+        runCatching {
+            registerReceiver(powerConnectedReceiver, IntentFilter(Intent.ACTION_POWER_CONNECTED))
+            lastPowerReceiverRegistered = true
+        }
         wirePipelines()
         autoInitializeComponents()
         startPeriodicCleanupLoop()
         startBatchSummarySchedulerLoop()
+        startPendantSyncSchedulerLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -146,9 +182,25 @@ class OmiForegroundService : Service() {
                 if (!address.isNullOrBlank()) {
                     serviceScope.launch {
                         val settings = app.settingsRepository.getSettings()
+                        app.bleManager.setLiveAudioStreamingDesired(
+                            settings.pendantCaptureMode == PendantCaptureMode.LIVE_STREAM
+                        )
                         app.settingsRepository.setSavedDevice(address, name ?: "Omi Pendant")
                         app.bleManager.connect(address, name, autoReconnect = settings.autoReconnect)
                     }
+                }
+            }
+            ACTION_SYNC_PENDANT_STORAGE -> {
+                serviceScope.launch {
+                    val overview = app.pendantStorageSyncManager.refreshInventory()
+                    if (overview.recordings.isNotEmpty()) {
+                        app.pendantStorageSyncManager.syncAllPending()
+                    }
+                }
+            }
+            ACTION_REFRESH_PENDANT_STORAGE -> {
+                serviceScope.launch {
+                    app.pendantStorageSyncManager.refreshInventory()
                 }
             }
         }
@@ -160,8 +212,16 @@ class OmiForegroundService : Service() {
     override fun onDestroy() {
         _isRunning.value = false
         _isListeningPaused.value = false
+        if (lastPowerReceiverRegistered) {
+            runCatching { unregisterReceiver(powerConnectedReceiver) }
+            lastPowerReceiverRegistered = false
+        }
         if (app.liveSession.isActive()) {
             app.liveSession.stop(playEndTone = false)
+        }
+        if (tempLiveAudioOverrideActive) {
+            tempLiveAudioOverrideActive = false
+            app.bleManager.setTemporaryLiveAudioOverride(false)
         }
         app.transcriber.setPaused(false)
         app.highAccuracyStt.release()
@@ -186,6 +246,9 @@ class OmiForegroundService : Service() {
                 )
             )
             app.bleManager.setAutoReconnect(settings.autoReconnect)
+            app.bleManager.setLiveAudioStreamingDesired(
+                settings.pendantCaptureMode == PendantCaptureMode.LIVE_STREAM
+            )
 
             // Initialize Sherpa-ONNX immediately if selected (or any) live model is already downloaded
             app.modelDownloadManager.setActiveModel(settings.liveSttModel)
@@ -222,6 +285,65 @@ class OmiForegroundService : Service() {
                     )
                 )
                 app.bleManager.setAutoReconnect(settings.autoReconnect)
+                app.bleManager.setLiveAudioStreamingDesired(
+                    settings.pendantCaptureMode == PendantCaptureMode.LIVE_STREAM
+                )
+            }
+        }
+
+        // 1b. Smart WakeLock management: release CPU wake lock while connected in Store & Sync idle
+        serviceScope.launch {
+            combine(
+                app.settingsRepository.settingsFlow,
+                app.bleManager.connectionState,
+                app.bleManager.isUsingPhoneMic,
+                app.liveSession.state,
+                app.pendantStorageSyncManager.overview
+            ) { settings, bleState, isPhoneMic, liveState, storageOverview ->
+                val isLive = liveState == LiveSessionState.CONNECTING ||
+                    liveState == LiveSessionState.LISTENING ||
+                    liveState == LiveSessionState.SPEAKING
+                isPhoneMic ||
+                    isLive ||
+                    storageOverview.isSyncing ||
+                    (settings.pendantCaptureMode == PendantCaptureMode.LIVE_STREAM &&
+                        bleState == BleConnectionState.STREAMING)
+            }.collect { needWakeLock ->
+                if (needWakeLock) {
+                    acquireWakeLock()
+                } else {
+                    releaseWakeLock()
+                }
+            }
+        }
+
+        // 1c. Auto-refresh pendant storage inventory and recover out-of-range recordings on connect
+        serviceScope.launch {
+            var previousHasStorage = false
+            app.bleManager.hasStorageService.collect { hasStorage ->
+                if (hasStorage && !previousHasStorage) {
+                    delay(1_500L) // Let GATT setup & RTC time sync finish
+                    if (!app.bleManager.hasStorageService.value) {
+                        previousHasStorage = false
+                        return@collect
+                    }
+                    val overview = app.pendantStorageSyncManager.refreshInventory()
+                    val settings = app.settingsRepository.getSettings()
+                    if (overview.recordings.isNotEmpty() && !overview.isSyncing) {
+                        val recoverInLive = settings.pendantCaptureMode == PendantCaptureMode.LIVE_STREAM &&
+                            settings.autoSyncPendantOnReconnect
+                        val syncOnConnectCharging = settings.pendantCaptureMode == PendantCaptureMode.STORE_AND_SYNC &&
+                            settings.pendantSyncSchedule == PendantSyncSchedule.ON_CHARGING &&
+                            isDeviceCharging()
+                        if (recoverInLive || syncOnConnectCharging) {
+                            Log.i(TAG, "Auto-syncing ${overview.recordings.size} pendant recording(s) on connect")
+                            app.pendantStorageSyncManager.syncAllPending()
+                        }
+                    }
+                } else if (!hasStorage && previousHasStorage) {
+                    app.pendantStorageSyncManager.resetOnDisconnect()
+                }
+                previousHasStorage = hasStorage
             }
         }
 
@@ -333,15 +455,25 @@ class OmiForegroundService : Service() {
             }
         }
 
-        // 5. Keep persistent notification live-updated with connection, battery, pause, and Gemini Live state
+        // 5. Keep persistent notification live-updated with connection, battery, pause, storage sync, and Gemini Live state
         serviceScope.launch {
-            combine(
+            val baseStateFlow = combine(
                 app.bleManager.connectionState,
                 app.bleManager.connectedDeviceName,
                 app.bleManager.batteryLevel,
                 app.liveSession.state,
                 combine(app.transcriber.isInitialized, _isListeningPaused) { ready, paused -> ready to paused }
             ) { bleState, devName, battery, liveState, (sttReady, isPaused) ->
+                Pair(Triple(bleState, devName, battery), Triple(liveState, sttReady, isPaused))
+            }
+
+            combine(
+                baseStateFlow,
+                app.pendantStorageSyncManager.overview,
+                app.settingsRepository.settingsFlow
+            ) { (bleTriple, liveTriple), storageOverview, settings ->
+                val (bleState, devName, battery) = bleTriple
+                val (liveState, sttReady, isPaused) = liveTriple
                 val isLive = liveState == LiveSessionState.CONNECTING ||
                     liveState == LiveSessionState.LISTENING ||
                     liveState == LiveSessionState.SPEAKING
@@ -355,6 +487,10 @@ class OmiForegroundService : Service() {
                     liveState == LiveSessionState.SPEAKING -> "$livePrefix: Speaking..."
                     liveState == LiveSessionState.LISTENING -> "$livePrefix: Listening (tap button to end)"
                     liveState == LiveSessionState.CONNECTING -> "Connecting to $livePrefix..."
+                    storageOverview.isSyncing -> {
+                        val pct = (storageOverview.overallProgress * 100).toInt()
+                        "Syncing pendant ($pct%) • ${storageOverview.activeSyncStage ?: "Downloading..."}"
+                    }
                     bleState == BleConnectionState.STREAMING -> {
                         val sttStr = when {
                             isPaused -> "Listening Paused"
@@ -368,7 +504,16 @@ class OmiForegroundService : Service() {
                             "${devName ?: "Omi"} connected$battStr • $sttStr"
                         }
                     }
-                    bleState == BleConnectionState.CONNECTED -> "${devName ?: "Omi"} connected"
+                    bleState == BleConnectionState.CONNECTED -> {
+                        val battStr = battery?.let { " • $it%" }.orEmpty()
+                        if (settings.pendantCaptureMode == PendantCaptureMode.STORE_AND_SYNC) {
+                            val pendingCount = storageOverview.recordings.size
+                            val pendingStr = if (pendingCount > 0) " • $pendingCount pending" else ""
+                            "${devName ?: "Omi"} connected$battStr • Store & Sync$pendingStr"
+                        } else {
+                            "${devName ?: "Omi"} connected$battStr"
+                        }
+                    }
                     bleState == BleConnectionState.CONNECTING -> "Connecting to ${devName ?: "Omi"}..."
                     bleState == BleConnectionState.SCANNING -> "Scanning for Omi pendant..."
                     else -> if (isPaused) "Listening Paused" else "Ready — tap Record or connect a pendant"
@@ -446,6 +591,10 @@ class OmiForegroundService : Service() {
                     app.bleManager.startPhoneMic()
                 }
             }
+            if (tempLiveAudioOverrideActive) {
+                tempLiveAudioOverrideActive = false
+                app.bleManager.setTemporaryLiveAudioOverride(false)
+            }
             return
         }
 
@@ -465,6 +614,11 @@ class OmiForegroundService : Service() {
             !app.bleManager.isUsingPhoneMic.value &&
             (app.bleManager.connectionState.value == BleConnectionState.STREAMING ||
                 app.bleManager.connectionState.value == BleConnectionState.CONNECTED)
+
+        if (usePendantMic && settings.pendantCaptureMode == PendantCaptureMode.STORE_AND_SYNC) {
+            tempLiveAudioOverrideActive = true
+            app.bleManager.setTemporaryLiveAudioOverride(true)
+        }
 
         if (effectiveLiveMode == LiveVoiceMode.ON_DEVICE_NANO) {
             if (app.audioPlayer.playbackState.value.isPlaying) {
@@ -1092,6 +1246,35 @@ class OmiForegroundService : Service() {
         }
     }
 
+    private fun startPendantSyncSchedulerLoop() {
+        serviceScope.launch {
+            while (isActive) {
+                delay(5 * 60 * 1000L)
+                val settings = app.settingsRepository.getSettings()
+                val schedule = settings.pendantSyncSchedule
+                if (schedule.intervalMs <= 0L) continue
+                if (!app.bleManager.hasStorageService.value || app.bleManager.isUsingPhoneMic.value) continue
+                if (settings.pendantSyncOnlyWhileCharging && !isDeviceCharging()) continue
+                if (app.pendantStorageSyncManager.overview.value.isSyncing) continue
+                val elapsed = System.currentTimeMillis() - settings.lastPendantSyncMs
+                if (elapsed >= schedule.intervalMs) {
+                    val overview = app.pendantStorageSyncManager.refreshInventory()
+                    if (overview.recordings.isNotEmpty() && !overview.isSyncing) {
+                        Log.i(TAG, "Scheduled sync triggered (${schedule.label})")
+                        app.pendantStorageSyncManager.syncAllPending()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isDeviceCharging(): Boolean {
+        val batteryStatus = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return false
+        val status = batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        return status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+    }
+
     private fun startForegroundSafely(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
@@ -1240,6 +1423,8 @@ class OmiForegroundService : Service() {
         const val ACTION_RETRANSCRIBE_LOCAL_HD = "com.harkenizer.app.ACTION_RETRANSCRIBE_LOCAL_HD"
         const val ACTION_RETRANSCRIBE_GROQ = "com.harkenizer.app.ACTION_RETRANSCRIBE_GROQ"
         const val ACTION_CONNECT_DEVICE = "com.harkenizer.app.ACTION_CONNECT_DEVICE"
+        const val ACTION_SYNC_PENDANT_STORAGE = "com.harkenizer.app.ACTION_SYNC_PENDANT_STORAGE"
+        const val ACTION_REFRESH_PENDANT_STORAGE = "com.harkenizer.app.ACTION_REFRESH_PENDANT_STORAGE"
 
         const val EXTRA_TRANSCRIPT_ID = "extra_transcript_id"
         const val EXTRA_DEVICE_ADDRESS = "extra_device_address"
@@ -1338,6 +1523,20 @@ class OmiForegroundService : Service() {
                 action = ACTION_CONNECT_DEVICE
                 putExtra(EXTRA_DEVICE_ADDRESS, address)
                 putExtra(EXTRA_DEVICE_NAME, name)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun syncPendantStorage(context: Context) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_SYNC_PENDANT_STORAGE
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun refreshPendantStorage(context: Context) {
+            val intent = Intent(context, OmiForegroundService::class.java).apply {
+                action = ACTION_REFRESH_PENDANT_STORAGE
             }
             ContextCompat.startForegroundService(context, intent)
         }

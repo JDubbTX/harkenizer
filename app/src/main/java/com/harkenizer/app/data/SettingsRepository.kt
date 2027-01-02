@@ -9,6 +9,8 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.harkenizer.app.ble.PendantCaptureMode
+import com.harkenizer.app.ble.PendantSyncSchedule
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -388,7 +390,13 @@ data class AppSettings(
     val minConversationSeconds: Int = 10,
     val liveSttModel: LiveSttModel = LiveSttModel.ZIPFORMER_20M,
     val highAccuracySttModel: HighAccuracySttModel = HighAccuracySttModel.PARAKEET_TDT_V2,
-    val groqApiKey: String = ""
+    val groqApiKey: String = "",
+    val pendantCaptureMode: PendantCaptureMode = PendantCaptureMode.LIVE_STREAM,
+    val pendantSyncSchedule: PendantSyncSchedule = PendantSyncSchedule.ON_CHARGING,
+    val pendantSyncOnlyWhileCharging: Boolean = false,
+    val autoSyncPendantOnReconnect: Boolean = true,
+    val autoClearPendantAfterSync: Boolean = true,
+    val lastPendantSyncMs: Long = 0L
 ) {
     companion object {
         const val DEFAULT_SUMMARY_MODEL = "gemini-3.5-flash-lite"
@@ -446,6 +454,12 @@ class SettingsRepository(private val context: Context) {
         val LIVE_STT_MODEL = stringPreferencesKey("live_stt_model")
         val HIGH_ACCURACY_STT_MODEL = stringPreferencesKey("high_accuracy_stt_model")
         val GROQ_API_KEY = stringPreferencesKey("groq_api_key")
+        val PENDANT_CAPTURE_MODE = stringPreferencesKey("pendant_capture_mode")
+        val PENDANT_SYNC_SCHEDULE = stringPreferencesKey("pendant_sync_schedule")
+        val PENDANT_SYNC_ONLY_WHILE_CHARGING = booleanPreferencesKey("pendant_sync_only_while_charging")
+        val AUTO_SYNC_PENDANT_ON_RECONNECT = booleanPreferencesKey("auto_sync_pendant_on_reconnect")
+        val AUTO_CLEAR_PENDANT_AFTER_SYNC = booleanPreferencesKey("auto_clear_pendant_after_sync")
+        val LAST_PENDANT_SYNC_MS = longPreferencesKey("last_pendant_sync_ms")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -489,7 +503,13 @@ class SettingsRepository(private val context: Context) {
             minConversationSeconds = prefs[Keys.MIN_CONVERSATION_SECONDS] ?: 10,
             liveSttModel = LiveSttModel.fromKey(prefs[Keys.LIVE_STT_MODEL]),
             highAccuracySttModel = HighAccuracySttModel.fromKey(prefs[Keys.HIGH_ACCURACY_STT_MODEL]),
-            groqApiKey = prefs[Keys.GROQ_API_KEY] ?: ""
+            groqApiKey = prefs[Keys.GROQ_API_KEY] ?: "",
+            pendantCaptureMode = PendantCaptureMode.fromKey(prefs[Keys.PENDANT_CAPTURE_MODE]),
+            pendantSyncSchedule = PendantSyncSchedule.fromKey(prefs[Keys.PENDANT_SYNC_SCHEDULE]),
+            pendantSyncOnlyWhileCharging = prefs[Keys.PENDANT_SYNC_ONLY_WHILE_CHARGING] ?: false,
+            autoSyncPendantOnReconnect = prefs[Keys.AUTO_SYNC_PENDANT_ON_RECONNECT] ?: true,
+            autoClearPendantAfterSync = prefs[Keys.AUTO_CLEAR_PENDANT_AFTER_SYNC] ?: true,
+            lastPendantSyncMs = prefs[Keys.LAST_PENDANT_SYNC_MS] ?: 0L
         )
     }
 
@@ -619,5 +639,29 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setGroqApiKey(key: String) {
         context.dataStore.edit { it[Keys.GROQ_API_KEY] = key.trim() }
+    }
+
+    suspend fun setPendantCaptureMode(mode: PendantCaptureMode) {
+        context.dataStore.edit { it[Keys.PENDANT_CAPTURE_MODE] = mode.key }
+    }
+
+    suspend fun setPendantSyncSchedule(schedule: PendantSyncSchedule) {
+        context.dataStore.edit { it[Keys.PENDANT_SYNC_SCHEDULE] = schedule.key }
+    }
+
+    suspend fun setPendantSyncOnlyWhileCharging(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.PENDANT_SYNC_ONLY_WHILE_CHARGING] = enabled }
+    }
+
+    suspend fun setAutoSyncPendantOnReconnect(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_SYNC_PENDANT_ON_RECONNECT] = enabled }
+    }
+
+    suspend fun setAutoClearPendantAfterSync(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_CLEAR_PENDANT_AFTER_SYNC] = enabled }
+    }
+
+    suspend fun setLastPendantSyncMs(timestampMs: Long) {
+        context.dataStore.edit { it[Keys.LAST_PENDANT_SYNC_MS] = timestampMs.coerceAtLeast(0L) }
     }
 }

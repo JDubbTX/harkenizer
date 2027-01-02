@@ -86,6 +86,7 @@ import com.harkenizer.app.R
 import com.harkenizer.app.audio.AvailableExternalMic
 import com.harkenizer.app.audio.MicInputPreference
 import com.harkenizer.app.ble.BleConnectionState
+import com.harkenizer.app.ble.PendantCaptureMode
 import com.harkenizer.app.ble.ScannedOmiDevice
 import com.harkenizer.app.data.LiveSttModel
 import com.harkenizer.app.data.LiveVoiceMode
@@ -121,6 +122,8 @@ fun LiveScreen(
     val isUsingPhoneMic by viewModel.isUsingPhoneMic.collectAsStateWithLifecycle()
     val availableExternalMics by viewModel.availableExternalMics.collectAsStateWithLifecycle()
     val micPreference by viewModel.micPreference.collectAsStateWithLifecycle()
+    val pendantStorageOverview by viewModel.pendantStorageOverview.collectAsStateWithLifecycle()
+    val hasStorageService by viewModel.hasStorageService.collectAsStateWithLifecycle()
 
     val modelStatus by viewModel.modelStatus.collectAsStateWithLifecycle()
     val sttReady by viewModel.sttReady.collectAsStateWithLifecycle()
@@ -196,6 +199,9 @@ fun LiveScreen(
                     StatusPill(
                         state = connectionState,
                         isListeningPaused = isListeningPaused,
+                        isStoreAndSync = !isUsingPhoneMic &&
+                            settings.pendantCaptureMode == PendantCaptureMode.STORE_AND_SYNC,
+                        isSyncing = pendantStorageOverview.isSyncing,
                         onTogglePause = { viewModel.togglePauseListening() }
                     )
                     CornerUsagePieBadge(usage = usage, onClick = onOpenUsageDialog)
@@ -251,6 +257,8 @@ fun LiveScreen(
                 connectionState = connectionState,
                 isUsingPhoneMic = isUsingPhoneMic,
                 isListeningPaused = isListeningPaused,
+                pendantCaptureMode = settings.pendantCaptureMode,
+                onSelectPendantCaptureMode = { viewModel.setPendantCaptureMode(it) },
                 deviceName = deviceName ?: settings.savedDeviceName.ifBlank { null },
                 savedDeviceAddress = settings.savedDeviceAddress,
                 batteryLevel = batteryLevel,
@@ -269,6 +277,29 @@ fun LiveScreen(
                 onDisconnect = { viewModel.disconnectDevice() },
                 onOpenPairingHelp = { showPairingHelp = true }
             )
+        }
+
+        // Pendant Offline Storage Card (shown in Store & Sync mode or when out-of-range recordings exist)
+        val showPendantStorageCard = !isUsingPhoneMic &&
+            (connectionState == BleConnectionState.CONNECTED || connectionState == BleConnectionState.STREAMING) &&
+            (settings.pendantCaptureMode == PendantCaptureMode.STORE_AND_SYNC ||
+                pendantStorageOverview.recordings.isNotEmpty() ||
+                pendantStorageOverview.isSyncing ||
+                hasStorageService && pendantStorageOverview.lastSyncSummary != null)
+        if (showPendantStorageCard) {
+            item {
+                PendantStorageCard(
+                    overview = pendantStorageOverview,
+                    captureMode = settings.pendantCaptureMode,
+                    syncSchedule = settings.pendantSyncSchedule,
+                    onRefresh = { viewModel.refreshPendantStorage() },
+                    onSyncAll = { viewModel.syncAllPendantRecordings() },
+                    onDownloadSingle = { viewModel.downloadPendantRecording(it) },
+                    onCancelSync = { viewModel.cancelPendantSync() },
+                    onDeleteSingle = { viewModel.deletePendantRecording(it) },
+                    onClearAll = { viewModel.clearAllPendantStorage() }
+                )
+            }
         }
 
         // Prominent To-Do Items Card (hidden when TODO generation is turned off)
@@ -311,6 +342,8 @@ fun LiveScreen(
                     connectionState == BleConnectionState.STREAMING,
                 isStreaming = connectionState == BleConnectionState.STREAMING,
                 isListeningPaused = isListeningPaused,
+                isStoreAndSync = !isUsingPhoneMic &&
+                    settings.pendantCaptureMode == PendantCaptureMode.STORE_AND_SYNC,
                 isLiveVoiceActive = liveSessionState == LiveSessionState.LISTENING ||
                     liveSessionState == LiveSessionState.SPEAKING ||
                     liveSessionState == LiveSessionState.CONNECTING,
@@ -339,10 +372,15 @@ fun LiveScreen(
 private fun StatusPill(
     state: BleConnectionState,
     isListeningPaused: Boolean = false,
+    isStoreAndSync: Boolean = false,
+    isSyncing: Boolean = false,
     onTogglePause: () -> Unit = {}
 ) {
-    val canToggle = state == BleConnectionState.STREAMING || state == BleConnectionState.CONNECTED
+    val canToggle = (state == BleConnectionState.STREAMING || state == BleConnectionState.CONNECTED) && !isStoreAndSync && !isSyncing
     val (label, color) = when {
+        isSyncing -> "Syncing" to MaterialTheme.colorScheme.secondary
+        isStoreAndSync && (state == BleConnectionState.CONNECTED || state == BleConnectionState.STREAMING) ->
+            "Store & Sync" to MaterialTheme.colorScheme.primary
         canToggle && isListeningPaused -> "Paused" to AmberAccent
         state == BleConnectionState.STREAMING -> "Listening" to MaterialTheme.colorScheme.tertiary
         state == BleConnectionState.CONNECTED -> "Connected" to MaterialTheme.colorScheme.primary
@@ -608,6 +646,8 @@ private fun AudioSourceCard(
     connectionState: BleConnectionState,
     isUsingPhoneMic: Boolean,
     isListeningPaused: Boolean,
+    pendantCaptureMode: PendantCaptureMode,
+    onSelectPendantCaptureMode: (PendantCaptureMode) -> Unit,
     deviceName: String?,
     savedDeviceAddress: String,
     batteryLevel: Int?,
@@ -676,6 +716,10 @@ private fun AudioSourceCard(
                         val sub = when {
                             isUsingPhoneMic && connectionState == BleConnectionState.STREAMING ->
                                 if (isListeningPaused) "${deviceName ?: "Phone mic"} • Listening Paused" else "Listening & transcribing (16kHz)"
+                            !isUsingPhoneMic &&
+                                pendantCaptureMode == PendantCaptureMode.STORE_AND_SYNC &&
+                                (connectionState == BleConnectionState.CONNECTED || connectionState == BleConnectionState.STREAMING) ->
+                                "Connected • Store & Sync (saving on pendant)"
                             connectionState == BleConnectionState.STREAMING ->
                                 if (isListeningPaused) "Connected • Listening Paused" else "Streaming $codecLabel"
                             connectionState == BleConnectionState.CONNECTED -> "Setting up audio & button services..."
@@ -723,6 +767,30 @@ private fun AudioSourceCard(
                         color = MaterialTheme.colorScheme.primary,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant
                     )
+                }
+            }
+
+            // Pendant Capture Mode toggle (Live Streaming vs Store & Sync battery saver)
+            if (!isUsingPhoneMic &&
+                (connectionState == BleConnectionState.CONNECTED || connectionState == BleConnectionState.STREAMING)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Mode:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    PendantCaptureMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = pendantCaptureMode == mode,
+                            onClick = { onSelectPendantCaptureMode(mode) },
+                            label = { Text(mode.shortLabel) }
+                        )
+                    }
                 }
             }
 
@@ -1057,6 +1125,7 @@ private fun LiveTranscriptCard(
     isConnected: Boolean,
     isStreaming: Boolean,
     isListeningPaused: Boolean,
+    isStoreAndSync: Boolean,
     isLiveVoiceActive: Boolean,
     silenceSeconds: Int,
     onFinalizeNow: () -> Unit
@@ -1111,6 +1180,7 @@ private fun LiveTranscriptCard(
             ) {
                 val placeholder = when {
                     isLiveVoiceActive -> "Ambient transcription paused during Gemini Live conversation."
+                    isStoreAndSync && isConnected -> "Store & Sync mode active — audio is being saved on your Omi pendant to save phone battery. Tap Sync in Pendant Storage above anytime."
                     isListeningPaused -> "Listening is paused. Tap the orange \"Paused\" pill above (or double-tap your pendant) to resume."
                     !sttReady -> "Download the on-device STT model above to begin transcribing."
                     !isStreaming && isConnected -> "Connected — starting audio stream... (pull down to refresh)"
